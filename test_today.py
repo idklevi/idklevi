@@ -34,13 +34,19 @@ class FakeResponse:
 
 
 class QueueSession:
-    def __init__(self, responses):
+    def __init__(self, responses, get_responses=()):
         self.responses = iter(responses)
         self.calls = []
+        self.get_responses = iter(get_responses)
+        self.get_calls = []
 
     def post(self, *args, **kwargs):
         self.calls.append((args, kwargs))
         return next(self.responses)
+
+    def get(self, *args, **kwargs):
+        self.get_calls.append((args, kwargs))
+        return next(self.get_responses)
 
 
 class AgeTests(unittest.TestCase):
@@ -114,6 +120,210 @@ class GitHubTests(unittest.TestCase):
             api.query("query", {})
         self.assertEqual(len(session.calls), 1)
         self.assertEqual(session.calls[0][1]["timeout"], today.TIMEOUT)
+
+    def test_unavailable_additions_error_returns_partial_graphql_data(self):
+        payload = {"data": {"repository": {"object": {"history": {
+            "edges": [{"cursor": "edge-1", "node": None}],
+            "pageInfo": {"hasNextPage": False, "endCursor": "edge-1"}}}}},
+            "errors": [{"message": "The additions count for this commit is unavailable.",
+                        "path": ["repository", "object", "history", "edges", 0, "node", "additions"]},
+                       {"message": "Cannot return null for non-nullable field Commit.additions.",
+                        "path": ["repository", "object", "history", "edges", 0, "node"]}]}
+        session = QueueSession([FakeResponse(payload)])
+        api = today.GitHub("token", "idklevi", session, sleep=lambda _: None)
+        data = api.query("query", {})
+        self.assertIsInstance(data, today.GraphQLData)
+        self.assertIsNone(data["repository"]["object"]["history"]["edges"][0]["node"])
+        self.assertIn("unavailable", data.errors[0]["message"])
+        self.assertEqual(len(session.calls), 1)
+
+    def test_graphql_error_details_are_sanitized_in_ci(self):
+        payload = {"data": None, "errors": [{"message": "private-owner/private-project commit abc123"}]}
+        api = today.GitHub("token", "idklevi", QueueSession([FakeResponse(payload)]))
+        with patch.dict(os.environ, {"PROFILE_README_CI": "1"}):
+            with self.assertRaises(today.GitHubRequestError) as caught:
+                api.query("query", {})
+        self.assertNotIn("private-owner", str(caught.exception))
+        self.assertNotIn("abc123", str(caught.exception))
+
+    def test_null_propagation_retries_page_without_statistics(self):
+        oid = "commit-with-null-propagation"
+        key = hashlib.sha256(oid.encode()).hexdigest()
+        partial = today.GraphQLData({"repository": {"object": {"history": {
+            "edges": [{"cursor": "edge-1", "node": None}],
+            "pageInfo": {"hasNextPage": False, "endCursor": "edge-1"}}}}},
+            [{"message": "The additions count for this commit is unavailable.",
+              "path": ["repository", "object", "history", "edges", 0, "node", "additions"]}])
+        identities = {"repository": {"object": {"history": {
+            "edges": [{"cursor": "edge-1", "node": {"oid": oid}}],
+            "pageInfo": {"hasNextPage": False, "endCursor": "edge-1"}}}}}
+        api = today.GitHub("token", "idklevi")
+        entry = {}
+        with patch.object(api, "query", side_effect=[partial, identities]) as query, \
+                patch.object(api, "commit_stats", return_value=None) as rest:
+            result = api.repo_history({"nameWithOwner": "idklevi/repo",
+                                       "defaultBranchRef": {"target": {"oid": "head"}}},
+                                      "user", entry, lambda: None)
+        self.assertIn("additions", query.call_args_list[0].args[0])
+        self.assertNotIn("additions", query.call_args_list[1].args[0])
+        self.assertNotIn("deletions", query.call_args_list[1].args[0])
+        self.assertIn("author:$author", query.call_args_list[1].args[0])
+        rest.assert_called_once_with("idklevi", "repo", oid)
+        self.assertEqual(result, {key: [None, None]})
+        self.assertEqual(entry["missing_stats"], {key: None})
+
+    def test_missing_deletions_stay_null_and_cache_validates(self):
+        oid = "commit-missing-deletions"
+        key = hashlib.sha256(oid.encode()).hexdigest()
+        partial = today.GraphQLData({"repository": {"object": {"history": {
+            "edges": [{"cursor": "edge-1", "node":
+                       {"oid": oid, "additions": 23, "deletions": None}}],
+            "pageInfo": {"hasNextPage": False, "endCursor": "edge-1"}}}}},
+            [{"message": "The deletions count for this commit is unavailable.",
+              "path": ["repository", "object", "history", "edges", 0, "node", "deletions"]}])
+        api = today.GitHub("token", "idklevi")
+        entry = {}
+        with patch.object(api, "query", return_value=partial), \
+                patch.object(api, "commit_stats", return_value=None):
+            result = api.repo_history({"nameWithOwner": "idklevi/repo",
+                                       "defaultBranchRef": {"target": {"oid": "head"}}},
+                                      "user", entry, lambda: None)
+        self.assertEqual(result[key], [23, None])
+        self.assertNotEqual(result[key], [23, 0])
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "cache.json"
+            today.write_cache(path, {"repo": entry})
+            loaded = today.read_cache(path)["repo"]
+        self.assertEqual(loaded["commits"][key], [23, None])
+        self.assertEqual(loaded["missing_stats"], {key: None})
+
+    def test_rest_stats_fallback_is_bounded_and_rate_limit_aware(self):
+        limited = FakeResponse({"message": "rate limit exceeded"}, 429, {"Retry-After": "2"})
+        success = FakeResponse({"stats": {"additions": 12, "deletions": 5}}, 200,
+                               {"X-RateLimit-Remaining": "4999"})
+        session = QueueSession([], [limited, success])
+        sleeps = []
+        api = today.GitHub("token", "idklevi", session, sleep=sleeps.append)
+        self.assertEqual(api.commit_stats("owner", "repo", "oid"), [12, 5])
+        self.assertEqual(len(session.get_calls), 2)
+        self.assertEqual(sleeps, [2])
+        self.assertIn("/repos/owner/repo/commits/oid", session.get_calls[0][0][0])
+
+    def test_unavailable_rest_stats_remain_unknown(self):
+        session = QueueSession([], [FakeResponse({"stats": None})])
+        api = today.GitHub("token", "idklevi", session)
+        self.assertIsNone(api.commit_stats("owner", "repo", "oid"))
+        self.assertEqual(api.rest_fallbacks, 1)
+
+    def test_rest_not_found_is_missing_stats_but_permission_is_fatal(self):
+        missing = QueueSession([], [FakeResponse({"message": "Not Found"}, 404)])
+        api = today.GitHub("token", "idklevi", missing)
+        self.assertIsNone(api.commit_stats("owner", "repo", "oid"))
+        denied = QueueSession([], [FakeResponse({"message": "Resource not accessible"}, 403)])
+        api = today.GitHub("token", "idklevi", denied)
+        with self.assertRaises(today.GitHubPermissionError):
+            api.commit_stats("owner", "repo", "oid")
+        self.assertEqual(len(denied.get_calls), 1)
+
+    def test_rest_transient_errors_stop_after_bounded_attempts(self):
+        session = QueueSession([], [FakeResponse({}, 502), FakeResponse({}, 502), FakeResponse({}, 502)])
+        api = today.GitHub("token", "idklevi", session, sleep=lambda _: None)
+        self.assertIsNone(api.commit_stats("owner", "repo", "oid"))
+        self.assertEqual(len(session.get_calls), 3)
+
+    def test_cached_missing_stats_can_resume_by_cursor_without_raw_oid_cache(self):
+        oid = "cached-missing-stat-oid"
+        key = hashlib.sha256(oid.encode()).hexdigest()
+        entry = {"head": hashlib.sha256(b"head").hexdigest(), "branch": "main",
+                 "order": [key], "commits": {key: [None, None]},
+                 "missing_stats": {key: "cursor-before"}, "pending": None}
+        repo = {"nameWithOwner": "idklevi/repo",
+                "defaultBranchRef": {"target": {"oid": "head"}}}
+        api = today.GitHub("token", "idklevi")
+        identities = {"repository": {"object": {"history": {"edges": [
+            {"cursor": "cursor-target", "node": {"oid": oid}}]}}}}
+        persisted = []
+        with patch.object(api, "query", return_value=identities) as query, \
+                patch.object(api, "commit_stats", return_value=[8, 2]) as rest:
+            api.retry_cached_stats(repo, "user", entry, lambda: persisted.append(True))
+        self.assertEqual(query.call_args.args[1]["cursor"], "cursor-before")
+        self.assertEqual(rest.call_args.args, ("idklevi", "repo", oid))
+        self.assertEqual(entry["commits"][key], [8, 2])
+        self.assertEqual(entry["missing_stats"], {})
+        self.assertTrue(persisted)
+
+    def test_partial_loc_does_not_block_independent_metrics(self):
+        oid = "one-authored-commit"
+        key = hashlib.sha256(oid.encode()).hexdigest()
+        last_good = today.existing_metrics()
+
+        class API:
+            login = "idklevi"
+            started = time.monotonic()
+            deadline = float("inf")
+
+            def profile(self):
+                return {"id": "viewer", "login": "idklevi", "followers": {"totalCount": 17}}
+
+            def repositories(self):
+                return [{"id": "repo", "nameWithOwner": "idklevi/repo",
+                         "owner": {"login": "idklevi"}, "stargazerCount": 9,
+                         "defaultBranchRef": {"name": "main", "target": {"oid": "head"}}}]
+
+            def repo_history(self, repo, user_id, entry, persist):
+                entry.update({"head": "head", "branch": "main", "order": [key],
+                              "commits": {key: [None, 5]}, "missing_stats": {key: None},
+                              "pending": None})
+                persist()
+                return entry["commits"]
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+                today, "cache_path", return_value=Path(temp) / "cache.json"):
+            metrics = today.metrics_from_github(API(), dt.date(2025, 1, 1))
+            cached = today.read_cache(Path(temp) / "cache.json")
+        self.assertEqual((metrics["repo_data"], metrics["star_data"], metrics["follower_data"]), (1, 9, 17))
+        self.assertEqual(metrics["commit_data"], 1)
+        self.assertTrue(metrics["history_complete"])
+        self.assertTrue(metrics["commit_count_exact"])
+        self.assertFalse(metrics["loc_complete"])
+        self.assertEqual(metrics["missing_stats_count"], 1)
+        self.assertEqual((metrics["loc_add"], metrics["loc_del"], metrics["loc_data"]),
+                         (last_good["loc_add"], last_good["loc_del"], last_good["loc_data"]))
+        self.assertEqual(cached[hashlib.sha256(b"repo").hexdigest()]["missing_stats"], {key: None})
+
+    def test_incomplete_history_preserves_last_good_history_and_loc_metrics(self):
+        baseline = today.existing_metrics()
+
+        class API:
+            login = "idklevi"
+            started = time.monotonic()
+            deadline = float("inf")
+
+            def __init__(self, failure):
+                self.failure = failure
+
+            def profile(self):
+                return {"id": "viewer", "login": "idklevi", "followers": {"totalCount": 4}}
+
+            def repositories(self):
+                return [{"id": "repo", "nameWithOwner": "idklevi/repo",
+                         "owner": {"login": "idklevi"}, "stargazerCount": 6,
+                         "defaultBranchRef": {"name": "main", "target": {"oid": "new-head"}}}]
+
+            def repo_history(self, repo, user_id, entry, persist):
+                raise self.failure
+
+        for failure in (today.GitHubHistoryUnavailable("missing"), today.GitHubTimeout("timeout")):
+            with self.subTest(failure=type(failure).__name__), tempfile.TemporaryDirectory() as temp, \
+                    patch.object(today, "cache_path", return_value=Path(temp) / "cache.json"):
+                metrics = today.metrics_from_github(API(failure), dt.date(2025, 1, 1))
+            self.assertEqual((metrics["repo_data"], metrics["star_data"], metrics["follower_data"]), (1, 6, 4))
+            self.assertFalse(metrics["history_complete"])
+            self.assertFalse(metrics["commit_count_exact"])
+            self.assertEqual((metrics["commit_data"], metrics["contrib_data"]),
+                             (baseline["commit_data"], baseline["contrib_data"]))
+            self.assertEqual((metrics["loc_add"], metrics["loc_del"], metrics["loc_data"]),
+                             (baseline["loc_add"], baseline["loc_del"], baseline["loc_data"]))
 
     def test_repository_pagination(self):
         first = {"data": {"user": {"repositories": {
@@ -295,6 +505,26 @@ class GitHubTests(unittest.TestCase):
                                        "defaultBranchRef": {"target": {"oid": "new-head"}}},
                                       "user-id", entry, lambda: None)
         self.assertEqual(result, {digest("rewritten"): [4, 1]})
+
+    def test_force_push_discards_interrupted_cursor_from_old_head(self):
+        response = {"repository": {"object": {"history": {
+            "edges": [{"cursor": "new-cursor", "node":
+                       {"oid": "new-authored", "additions": 3, "deletions": 1}}],
+            "pageInfo": {"hasNextPage": False, "endCursor": "new-cursor"}}}}}
+        api = today.GitHub("token", "idklevi")
+        old_key = hashlib.sha256(b"old-partial").hexdigest()
+        entry = {"head": hashlib.sha256(b"old-cached-head").hexdigest(), "commits": {}, "order": [],
+                 "pending": {"head": "old-in-progress-head", "mode": "full",
+                             "commits": {old_key: [10, 0]}, "order": [old_key],
+                             "missing_stats": {}, "cursor": "old-cursor", "seen": [],
+                             "pages": 1, "page_size": 100}}
+        with patch.object(api, "query", return_value=response) as query:
+            result = api.repo_history({"nameWithOwner": "idklevi/repo",
+                                       "defaultBranchRef": {"target": {"oid": "new-head"}}},
+                                      "user-id", entry, lambda: None)
+        self.assertEqual(query.call_args.args[1]["head"], "new-head")
+        self.assertIsNone(query.call_args.args[1]["cursor"])
+        self.assertEqual(set(result), {hashlib.sha256(b"new-authored").hexdigest()})
 
     def test_page_budget_preserves_pending_cursor_for_next_run(self):
         api = today.GitHub("token", "idklevi")

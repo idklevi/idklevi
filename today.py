@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import tempfile
 import time
+from urllib.parse import quote
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
@@ -28,6 +29,9 @@ TIMEOUT = (5, 30)
 MAX_EXECUTION_SECONDS = 480
 HISTORY_PAGE_SIZE = 100
 MAX_HISTORY_PAGES = 1000
+MAX_REST_STATS_FALLBACKS = 10
+MAX_MISSING_STATS_RECHECKS = 10
+REST_API = "https://api.github.com"
 CACHE_SCHEMA_VERSION = 2
 INDIA = ZoneInfo("Asia/Kolkata")
 SVG = "{http://www.w3.org/2000/svg}"
@@ -47,14 +51,50 @@ GRAPHQL_QUERIES = {
         "history(first:1,author:$author) { edges { node { oid } } "
         "pageInfo { hasNextPage } } } } } }"
     ),
+    "history_identities": (
+        "query($owner:String!,$name:String!,$head:GitObjectID!,$author:CommitAuthor!,"
+        "$cursor:String,$pageSize:Int!){repository(owner:$owner,name:$name){object(oid:$head){"
+        "... on Commit{history(first:$pageSize,after:$cursor,author:$author){"
+        "edges{cursor node{oid}} pageInfo{hasNextPage endCursor}}}}}}"
+    ),
     "repository_history": (
         "query($owner:String!,$name:String!,$head:GitObjectID!,$author:CommitAuthor!,"
         "$cursor:String,$pageSize:Int!) { repository(owner:$owner,name:$name) { "
         "object(oid:$head) { ... on Commit { history(first:$pageSize,after:$cursor,"
-        "author:$author) { edges { node { oid additions deletions } } "
+        "author:$author) { edges { cursor node { oid additions deletions } } "
         "pageInfo { hasNextPage endCursor } } } } } }"
     ),
 }
+
+
+class GraphQLData(dict):
+    def __init__(self, data: dict, errors: list[dict]):
+        super().__init__(data)
+        self.errors = errors
+
+
+def is_commit_stats_error(error: dict) -> bool:
+    path = error.get("path") or []
+    message = str(error.get("message", "")).casefold()
+    return (any(part in ("additions", "deletions") for part in path)
+            or (("addition" in message or "deletion" in message)
+                and any(term in message for term in
+                        ("unavailable", "not available", "cannot return null", "non-nullable"))))
+
+def error_edge_indexes(errors: list[dict]) -> set[int]:
+    indexes = set()
+    for error in errors:
+        path = error.get("path") or []
+        for index, part in enumerate(path[:-1]):
+            if part == "edges" and isinstance(path[index + 1], int):
+                indexes.add(path[index + 1])
+    return indexes
+
+
+def safe_api_error(message: str) -> str:
+    if os.environ.get("PROFILE_README_CI") == "1":
+        return "GitHub GraphQL request failed"
+    return message
 
 
 class GitHubRequestError(RuntimeError):
@@ -66,6 +106,10 @@ class GitHubTimeout(GitHubRequestError):
 
 
 class GitHubPermissionError(GitHubRequestError):
+    pass
+
+
+class GitHubHistoryUnavailable(GitHubRequestError):
     pass
 
 
@@ -117,6 +161,9 @@ class GitHub:
         self.verbose = verbose
         self.request_count = 0
         self.rate_remaining = "unknown"
+        self.rest_fallbacks = 0
+        self.rest_budget_logged = False
+        self.stats_rechecks = 0
         self.headers = {"Authorization": f"Bearer {token}",
                         "Accept": "application/vnd.github+json"}
 
@@ -166,7 +213,7 @@ class GitHub:
                             progress(f"Rate limited; waiting {wait:.1f}s")
                             self.sleep(wait)
                             continue
-                        break
+                        raise GitHubTimeout("GitHub rate limit retries exhausted")
                     if response.status_code in (400, 401, 403, 404, 422):
                         raise GitHubPermissionError(
                             f"GitHub rejected request with HTTP {response.status_code}")
@@ -178,22 +225,24 @@ class GitHub:
                     lowered = messages.lower()
                     if any(term in lowered for term in ("not authorized", "permission", "resource not accessible",
                                                          "bad credentials", "requires authentication")):
-                        raise GitHubPermissionError("GitHub permission error: " + messages)
+                        raise GitHubPermissionError("GitHub permission error: " + safe_api_error(messages))
                     if "rate limit" in lowered:
                         last_error = GitHubRequestError("GitHub GraphQL rate limit")
+                        retry_after = response.headers.get("Retry-After")
+                        reset_at = response.headers.get("X-RateLimit-Reset")
+                        wait = max(1, int(retry_after)) if retry_after else max(
+                            1, int(reset_at) - int(time.time())) if reset_at else 2 ** attempt
                         if attempt < 2:
-                            retry_after = response.headers.get("Retry-After")
-                            reset_at = response.headers.get("X-RateLimit-Reset")
-                            wait = max(1, int(retry_after)) if retry_after else max(
-                                1, int(reset_at) - int(time.time())) if reset_at else 2 ** attempt
                             remaining = self.deadline - time.monotonic()
                             if wait >= remaining:
                                 raise ExecutionDeadlineExceeded("GitHub rate-limit wait exceeds execution deadline")
                             progress(f"Rate limited; waiting {wait:.1f}s")
                             self.sleep(wait)
                             continue
-                        break
-                    terminal_error = GitHubRequestError("GitHub GraphQL error: " + messages)
+                        raise GitHubTimeout("GitHub GraphQL rate limit retries exhausted")
+                    if all(is_commit_stats_error(error) for error in payload["errors"]):
+                        return GraphQLData(payload.get("data") or {}, payload["errors"])
+                    terminal_error = GitHubRequestError("GitHub GraphQL error: " + safe_api_error(messages))
                     break
                 if not isinstance(payload.get("data"), dict):
                     raise GitHubRequestError("GitHub returned no GraphQL data")
@@ -221,6 +270,110 @@ class GitHub:
             if response is not None and response.status_code in (500, 502, 503, 504):
                 raise GitHubTimeout(f"GitHub server returned HTTP {response.status_code} after retries") from last_error
         raise GitHubRequestError(f"GitHub request failed after retries: {last_error}") from last_error
+
+    def commit_stats(self, owner: str, name: str, oid: str) -> list[int] | None:
+        if self.rest_fallbacks >= MAX_REST_STATS_FALLBACKS:
+            if not self.rest_budget_logged:
+                progress("REST commit-stat fallback budget reached; remaining LOC stats stay incomplete")
+                self.rest_budget_logged = True
+            return None
+        self.rest_fallbacks += 1
+        url = f"{REST_API}/repos/{quote(owner, safe='')}/{quote(name, safe='')}/commits/{quote(oid, safe='')}"
+        for attempt in range(3):
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                progress("REST commit-stat fallback stopped at execution deadline")
+                return None
+            started = time.monotonic()
+            try:
+                response = self.session.get(url, headers=self.headers,
+                                            timeout=(min(TIMEOUT[0], remaining / 2),
+                                                     min(TIMEOUT[1], remaining / 2)))
+                elapsed = time.monotonic() - started
+                self.request_count += 1
+                self.rate_remaining = response.headers.get("X-RateLimit-Remaining", "unknown")
+                progress(f"API response {self.request_count}: {elapsed:.2f}s; rate remaining "
+                         f"{self.rate_remaining}; elapsed {time.monotonic() - self.started:.1f}s")
+                status = response.status_code
+                if status == 401:
+                    raise GitHubPermissionError("GitHub rejected REST commit-stat request with HTTP 401")
+                if status in (403, 429):
+                    try:
+                        detail = str(response.json()).lower()
+                    except (ValueError, TypeError):
+                        detail = ""
+                    limited = (status == 429 or response.headers.get("X-RateLimit-Remaining") == "0"
+                               or "rate limit" in detail or "abuse detection" in detail)
+                    if not limited:
+                        raise GitHubPermissionError("GitHub rejected REST commit-stat request with HTTP 403")
+                    retry_after = response.headers.get("Retry-After")
+                    reset_at = response.headers.get("X-RateLimit-Reset")
+                    wait = max(1, int(retry_after)) if retry_after else max(
+                        1, int(reset_at) - int(time.time())) if reset_at else 2 ** attempt
+                    if attempt == 2 or wait >= self.deadline - time.monotonic():
+                        progress("REST commit-stat fallback stopped by rate limit")
+                        return None
+                    self.sleep(wait)
+                    continue
+                if status in (404, 422):
+                    return None
+                if status in (500, 502, 503, 504):
+                    if attempt < 2:
+                        self.sleep(min(2 ** attempt, max(0, self.deadline - time.monotonic())))
+                        continue
+                    progress("REST commit-stat fallback failed after server retries")
+                    return None
+                if 400 <= status < 500:
+                    raise GitHubRequestError(
+                        f"GitHub rejected REST commit-stat request with HTTP {status}")
+                if status >= 400:
+                    response.raise_for_status()
+                payload = response.json()
+                stats = payload.get("stats") or {}
+                additions, deletions = stats.get("additions"), stats.get("deletions")
+                if (isinstance(additions, int) and additions >= 0
+                        and isinstance(deletions, int) and deletions >= 0):
+                    return [additions, deletions]
+                return None
+            except GitHubPermissionError:
+                raise
+            except requests.Timeout:
+                if attempt < 2:
+                    self.sleep(min(2 ** attempt, max(0, self.deadline - time.monotonic())))
+                    continue
+                progress("REST commit-stat fallback timed out")
+                return None
+            except (requests.RequestException, ValueError):
+                if attempt < 2:
+                    self.sleep(min(2 ** attempt, max(0, self.deadline - time.monotonic())))
+                    continue
+                progress("REST commit-stat fallback failed after request retries")
+                return None
+        return None
+
+    def retry_cached_stats(self, repo: dict, user_id: str, entry: dict, persist) -> None:
+        owner, name = repo["nameWithOwner"].split("/", 1)
+        head = repo["defaultBranchRef"]["target"]["oid"]
+        for commit_key, after in list((entry.get("missing_stats") or {}).items()):
+            if self.stats_rechecks >= MAX_MISSING_STATS_RECHECKS:
+                progress("Cached missing-stat recheck budget reached")
+                return
+            self.stats_rechecks += 1
+            if time.monotonic() >= self.deadline:
+                return
+            variables = {"owner": owner, "name": name, "head": head, "author": {"id": user_id},
+                         "cursor": after, "pageSize": 1}
+            data = self.query(GRAPHQL_QUERIES["history_identities"], variables)
+            history = (((data.get("repository") or {}).get("object") or {}).get("history") or {})
+            node = ((history.get("edges") or [{}])[0].get("node") or {})
+            oid = node.get("oid")
+            if not oid or hashlib.sha256(oid.encode()).hexdigest() != commit_key:
+                continue
+            stats = self.commit_stats(owner, name, oid)
+            if stats is not None:
+                entry["commits"][commit_key] = stats
+                entry["missing_stats"].pop(commit_key, None)
+                persist()
 
     def profile(self) -> dict:
         try:
@@ -264,36 +417,37 @@ class GitHub:
                                   "author": {"id": user_id}})
         repository = data.get("repository")
         if not repository:
-            raise GitHubRequestError(f"Diagnostic repository query failed for {repo['nameWithOwner']}")
+            raise GitHubRequestError(f"Diagnostic repository query failed for {repository_label(repo)}")
         history = ((repository.get("object") or {}).get("history"))
         progress(f"Diagnostic history query: OK for {repository_label(repo)}; authored commits found "
                  f"{len((history or {}).get('edges') or [])}")
 
-    def repo_history(self, repo: dict, user_id: str, entry: dict, persist) -> dict[str, list[int]]:
+    def repo_history(self, repo: dict, user_id: str, entry: dict, persist) -> dict[str, list[int | None]]:
         branch = repo.get("defaultBranchRef")
         if not branch or not (branch.get("target") or {}).get("oid"):
-            entry.update({"head": None, "commits": {}, "order": [], "pending": None})
+            entry.update({"head": None, "commits": {}, "order": [], "missing_stats": {}, "pending": None})
             persist()
             return {}
         owner, name = repo["nameWithOwner"].split("/", 1)
         pending = entry.get("pending")
-        candidate = (pending or {}).get("head") or branch["target"]["oid"]
+        candidate = branch["target"]["oid"]
         if not pending or pending.get("head") != candidate:
             old_order, old_commits = entry.get("order") or [], entry.get("commits") or {}
-            pending = {"head": candidate, "mode": "full",
-                       "base_order": old_order, "base_commits": old_commits,
-                       "order": [], "commits": {}, "cursor": None, "seen": [],
+            pending = {"head": candidate, "mode": "full", "base_order": old_order,
+                       "base_commits": old_commits, "order": [], "commits": {},
+                       "missing_stats": {}, "cursor": None, "seen": [],
                        "page_size": HISTORY_PAGE_SIZE, "pages": 0}
             entry["pending"] = pending
             persist()
+        pending.setdefault("missing_stats", {})
         cursors = set(pending.get("seen") or [])
         while True:
             cursor = pending.get("cursor")
             if cursor is not None and cursor in cursors:
                 raise GitHubRequestError(f"Repeated history cursor for {repository_label(repo)}")
             variables = {"owner": owner, "name": name, "head": candidate,
-                         "author": {"id": user_id},
-                         "cursor": cursor, "pageSize": pending["page_size"]}
+                         "author": {"id": user_id}, "cursor": cursor,
+                         "pageSize": pending["page_size"]}
             if pending.get("pages", 0) >= MAX_HISTORY_PAGES:
                 progress(f"{repository_label(repo)}: page budget reached; checkpoint saved for next run")
                 persist()
@@ -311,30 +465,87 @@ class GitHub:
                 cursors.add(cursor)
             repo_data = data.get("repository")
             history = ((repo_data or {}).get("object") or {}).get("history")
-            if history is None:
-                if not repo_data:
-                    raise GitHubPermissionError(f"Repository is unavailable: {repository_label(repo)}")
-                raise GitHubRequestError(f"Pinned commit is unavailable for {repository_label(repo)}")
+            errors = getattr(data, "errors", [])
+            full_edges = (history or {}).get("edges") or []
+            must_retry_light = (history is None or any(
+                not isinstance(edge, dict) or not isinstance(edge.get("node"), dict)
+                or not edge["node"].get("oid") for edge in full_edges))
+            if must_retry_light:
+                progress(f"{repository_label(repo)}: retrying page without commit statistics")
+                identity_data = self.query(GRAPHQL_QUERIES["history_identities"], variables)
+                identity_repo = identity_data.get("repository")
+                identity_history = (((identity_repo or {}).get("object") or {}).get("history"))
+                if identity_history is None:
+                    raise GitHubHistoryUnavailable(
+                        f"Commit identities unavailable for {repository_label(repo)}")
+                identity_edges = identity_history.get("edges") or []
+                page = identity_history.get("pageInfo")
+                if not identity_edges and (history is None or errors or full_edges):
+                    raise GitHubHistoryUnavailable(
+                        f"Commit identities unavailable for {repository_label(repo)}")
+                if full_edges and len(identity_edges) != len(full_edges):
+                    raise GitHubHistoryUnavailable(
+                        f"History page changed during retry for {repository_label(repo)}")
+            else:
+                identity_edges = full_edges
+                page = history.get("pageInfo")
+            if page is None:
+                raise GitHubHistoryUnavailable(f"History pagination unavailable for {repository_label(repo)}")
             pending["pages"] = pending.get("pages", 0) + 1
-            for edge in history.get("edges") or []:
-                node = edge.get("node") or {}
-                commit_key = hashlib.sha256(node["oid"].encode()).hexdigest()
+            previous_cursor = cursor
+            missing_count = 0
+            error_indexes = error_edge_indexes(errors)
+            for index, edge in enumerate(identity_edges):
+                node = edge.get("node") if isinstance(edge, dict) else None
+                oid = node.get("oid") if isinstance(node, dict) else None
+                if not isinstance(oid, str) or not oid:
+                    raise GitHubHistoryUnavailable(
+                        f"Commit identity missing for {repository_label(repo)}")
+                commit_key = hashlib.sha256(oid.encode()).hexdigest()
+                full_node = None
+                if index < len(full_edges) and isinstance(full_edges[index], dict):
+                    candidate_node = full_edges[index].get("node")
+                    if isinstance(candidate_node, dict) and candidate_node.get("oid") == oid:
+                        full_node = candidate_node
+                stats = []
+                for field in ("additions", "deletions"):
+                    value = (full_node or {}).get(field)
+                    stats.append(value if isinstance(value, int) and value >= 0 else None)
+                incomplete = any(value is None for value in stats)
+                should_fallback = (incomplete and (not errors or not error_indexes
+                                    or index in error_indexes or full_node is None))
+                if should_fallback:
+                    rest_stats = self.commit_stats(owner, name, oid)
+                    if rest_stats is not None:
+                        stats = rest_stats
+                        incomplete = False
                 if commit_key in pending["commits"]:
-                    continue
-                if node.get("additions") is None or node.get("deletions") is None:
-                    raise GitHubRequestError(f"GitHub returned incomplete commit stats for {repository_label(repo)}")
-                pending["commits"][commit_key] = [int(node["additions"]), int(node["deletions"])]
-                pending["order"].append(commit_key)
+                    previous = pending["commits"][commit_key]
+                    stats = [new if new is not None else old for old, new in zip(previous, stats)]
+                    incomplete = any(value is None for value in stats)
+                pending["commits"][commit_key] = stats
+                if commit_key not in pending["order"]:
+                    pending["order"].append(commit_key)
+                if incomplete:
+                    pending["missing_stats"][commit_key] = previous_cursor
+                    missing_count += 1
+                else:
+                    pending["missing_stats"].pop(commit_key, None)
+                edge_cursor = edge.get("cursor") if isinstance(edge, dict) else None
+                if isinstance(edge_cursor, str):
+                    previous_cursor = edge_cursor
             progress(f"{repository_label(repo)}: history pages fetched {pending['pages']}; "
                      f"authored commits discovered {len(pending['order'])}; "
+                     f"missing stats on page {missing_count}; "
                      f"elapsed {time.monotonic() - self.started:.1f}s")
-            page = history["pageInfo"]
             if not page["hasNextPage"]:
                 entry.update({"head": candidate, "commits": pending["commits"],
-                              "order": pending["order"], "pending": None})
+                              "order": pending["order"], "missing_stats": pending["missing_stats"],
+                              "pending": None})
                 persist()
                 progress(f"{repository_label(repo)}: history complete; "
-                         f"{len(pending['order'])} authored commits")
+                         f"{len(pending['order'])} authored commits; "
+                         f"missing stats {len(pending['missing_stats'])}")
                 return entry["commits"]
             end_cursor = page["endCursor"]
             if not end_cursor or end_cursor == cursor or end_cursor in cursors:
@@ -353,6 +564,15 @@ def cache_path(login: str) -> Path:
 
 
 def read_cache(path: Path) -> dict:
+    def valid_stats(stats) -> bool:
+        return (isinstance(stats, list) and len(stats) == 2
+                and all(number is None or isinstance(number, int) and number >= 0
+                        for number in stats))
+
+    def valid_missing(missing, commits) -> bool:
+        return (isinstance(missing, dict) and set(missing) <= set(commits)
+                and all(cursor is None or isinstance(cursor, str) for cursor in missing.values()))
+
     try:
         result = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(result, dict) or result.get("schema_version") != CACHE_SCHEMA_VERSION:
@@ -366,12 +586,15 @@ def read_cache(path: Path) -> dict:
                 continue
             commits = value["commits"]
             order = value.get("order")
-            if not isinstance(order, list) or set(order) != set(commits):
+            missing = value.get("missing_stats", {})
+            if (not isinstance(order, list) or set(order) != set(commits)
+                    or any(not valid_stats(stats) for stats in commits.values())
+                    or not valid_missing(missing, commits)):
                 continue
-            if any(not isinstance(stats, list) or len(stats) != 2
-                   or any(not isinstance(number, int) or number < 0 for number in stats)
-                   for stats in commits.values()):
-                continue
+            for key, stats in commits.items():
+                if any(number is None for number in stats):
+                    missing.setdefault(key, None)
+            value["missing_stats"] = missing
             pending = value.get("pending")
             if pending:
                 if (not isinstance(pending, dict) or not pending.get("head")
@@ -380,12 +603,14 @@ def read_cache(path: Path) -> dict:
                         or set(pending["order"]) != set(pending["commits"])
                         or not isinstance(pending.get("cursor"), (str, type(None)))
                         or not isinstance(pending.get("pages"), int)
-                        or not isinstance(pending.get("page_size"), int)):
+                        or not isinstance(pending.get("page_size"), int)
+                        or not valid_missing(pending.get("missing_stats", {}), pending["commits"])
+                        or any(not valid_stats(stats) for stats in pending["commits"].values())):
                     continue
-                if any(not isinstance(stats, list) or len(stats) != 2
-                       or any(not isinstance(number, int) or number < 0 for number in stats)
-                       for stats in pending["commits"].values()):
-                    continue
+                pending_missing = pending.setdefault("missing_stats", {})
+                for key, stats in pending["commits"].items():
+                    if any(number is None for number in stats):
+                        pending_missing.setdefault(key, None)
             valid[str(repo_id)] = value
         return valid
     except (FileNotFoundError, json.JSONDecodeError):
@@ -415,16 +640,16 @@ def write_cache(path: Path, repositories: dict) -> None:
 def metrics_from_github(api: GitHub, today: dt.date | None = None) -> dict:
     user = api.profile()
     repos = api.repositories()
+    last_good = existing_metrics()
     cache_file = cache_path(api.login)
     cache = read_cache(cache_file)
     updated = dict(cache)
     active_repo_ids = set()
     owned_count = stars = 0
+    history_complete = True
     for index, repo in enumerate(repos, start=1):
-        if time.monotonic() >= api.deadline:
-            raise ExecutionDeadlineExceeded("GitHub execution deadline reached")
-            if not repo:
-                raise GitHubRequestError("GitHub returned a null repository entry")
+        if not repo:
+            raise GitHubRequestError("GitHub returned a null repository entry")
         label = repository_label(repo)
         repo_id = hashlib.sha256(str(repo["id"]).encode()).hexdigest()
         active_repo_ids.add(repo_id)
@@ -432,7 +657,7 @@ def metrics_from_github(api: GitHub, today: dt.date | None = None) -> dict:
         if branch_ref is not None:
             oid = ((branch_ref.get("target") or {}).get("oid"))
             if not oid:
-                raise GitHubRequestError(f"GitHub returned no default branch head for {repo['nameWithOwner']}")
+                raise GitHubRequestError(f"GitHub returned no default branch head for {label}")
             head = hashlib.sha256(oid.encode()).hexdigest()
         else:
             head = None
@@ -440,72 +665,110 @@ def metrics_from_github(api: GitHub, today: dt.date | None = None) -> dict:
         entry = dict(existing)
         updated[repo_id] = entry
         percentage = index * 100 / max(1, len(repos))
+
+        def persist() -> None:
+            snapshot = {key: dict(value) for key, value in updated.items()}
+            snapshot[repo_id] = entry
+            write_cache(cache_file, snapshot)
+
         if head is None:
             state = "hit" if "head" in entry and not entry.get("pending") else "miss"
             progress(f"Repository {index}/{len(repos)} ({percentage:.1f}%): "
                      f"{label}; empty repository; cache {state}")
-            commit_stats = {}
-            entry.update({"head": None, "commits": {}, "order": [], "pending": None})
+            entry.update({"head": None, "commits": {}, "order": [], "missing_stats": {}, "pending": None})
         elif repo.get("isArchived"):
-            commit_stats = existing.get("commits", {})
             progress(f"Repository {index}/{len(repos)} ({percentage:.1f}%): "
                      f"{label}; archived repository; cached history retained")
             if not entry:
-                entry.update({"head": head, "commits": {}, "order": [], "branch": repo["defaultBranchRef"].get("name")})
+                history_complete = False
+                entry.update({"head": head, "commits": {}, "order": [], "missing_stats": {},
+                              "branch": branch_ref.get("name")})
         elif ("head" in entry and entry.get("head") == head and not entry.get("pending")
-              and entry.get("branch") == repo["defaultBranchRef"].get("name")):
-            commit_stats = existing.get("commits", {})
+              and entry.get("branch") == branch_ref.get("name")):
             progress(f"Repository {index}/{len(repos)} ({percentage:.1f}%): "
-                     f"{label}; cache hit; {len(commit_stats)} authored commits; "
+                     f"{label}; cache hit; {len(entry.get('order') or [])} authored commits; "
                      f"elapsed {time.monotonic() - api.started:.1f}s")
+            if entry.get("missing_stats"):
+                try:
+                    api.retry_cached_stats(repo, user["id"], entry, persist)
+                except GitHubTimeout:
+                    progress(f"{label}: cached missing-stat retry timed out; retaining prior LOC total")
+        elif time.monotonic() >= api.deadline:
+            history_complete = False
+            progress(f"{label}: execution deadline reached; history remains incomplete")
         else:
             pending_head = (entry.get("pending") or {}).get("head")
-            state = "resume" if pending_head == repo["defaultBranchRef"]["target"]["oid"] else "miss"
+            state = "resume" if pending_head == branch_ref["target"]["oid"] else "miss"
             progress(f"Repository {index}/{len(repos)} ({percentage:.1f}%): "
                      f"{label}; cache {state}; elapsed {time.monotonic() - api.started:.1f}s")
-
-            def persist() -> None:
-                snapshot = {key: dict(value) for key, value in updated.items()}
-                snapshot[repo_id] = entry
-                write_cache(cache_file, snapshot)
-
-            commit_stats = api.repo_history(repo, user["id"], entry, persist)
-        # Publish only histories that reached a final page.
+            try:
+                api.repo_history(repo, user["id"], entry, persist)
+            except (GitHubHistoryUnavailable, GitHubTimeout):
+                history_complete = False
+                progress(f"{label}: history incomplete; preserving last-known-good history metrics")
         if entry.get("pending"):
-            commit_stats = {}
-        else:
-            entry.update({"head": head, "commits": commit_stats})
-            if branch_ref is not None:
-                entry["branch"] = branch_ref.get("name")
+            history_complete = False
+        elif head is not None:
+            entry["head"] = head
+            entry["branch"] = branch_ref.get("name")
         updated[repo_id] = entry
+
         owner_login = (repo.get("owner") or {}).get("login")
         if not isinstance(owner_login, str):
-            raise GitHubRequestError(f"GitHub returned no owner login for {repo['nameWithOwner']}")
+            raise GitHubRequestError(f"GitHub returned no owner login for {label}")
         if owner_login.casefold() == user["login"].casefold():
             owned_count += 1
             if repo.get("stargazerCount") is None:
                 raise GitHubRequestError("GitHub returned no repository star count")
             stars += int(repo["stargazerCount"])
-    unique_commits = {}
-    contributed_repo_ids = set()
-    # Repositories absent from authenticated discovery may be deleted or inaccessible.
-    # Remove them from current aggregate metrics and cache.
+
     for repo_id in list(updated):
         if repo_id not in active_repo_ids:
             del updated[repo_id]
+
+    unique_commits = {}
+    contributed_repo_ids = set()
+    stats_conflicts = set()
     for repo_id, cached_repo in updated.items():
-        if cached_repo.get("commits"):
+        if cached_repo.get("pending"):
+            continue
+        if cached_repo.get("order"):
             contributed_repo_ids.add(repo_id)
-    # Deduplicate commits that also appear in repository forks.
-    for cached_repo in updated.values():
-        unique_commits.update(cached_repo.get("commits", {}))
-    added = sum(stats[0] for stats in unique_commits.values())
-    deleted = sum(stats[1] for stats in unique_commits.values())
+        for key, stats in (cached_repo.get("commits") or {}).items():
+            previous = unique_commits.get(key)
+            if previous is None:
+                unique_commits[key] = list(stats)
+                continue
+            for component, value in enumerate(stats):
+                if value is None:
+                    continue
+                if previous[component] is not None and previous[component] != value:
+                    stats_conflicts.add(key)
+                elif previous[component] is None:
+                    previous[component] = value
+
+    missing_count = sum(any(value is None for value in stats) for stats in unique_commits.values())
+    missing_count += len(stats_conflicts)
+    if not history_complete:
+        commit_count, contribution_count = last_good["commit_data"], last_good["contrib_data"]
+    else:
+        commit_count, contribution_count = len(unique_commits), len(contributed_repo_ids)
+    loc_complete = history_complete and missing_count == 0
+    if loc_complete:
+        added = sum(stats[0] for stats in unique_commits.values())
+        deleted = sum(stats[1] for stats in unique_commits.values())
+        net = added - deleted
+    else:
+        added, deleted, net = last_good["loc_add"], last_good["loc_del"], last_good["loc_data"]
+        reason = "history incomplete" if not history_complete else f"stats missing for {missing_count} commits"
+        progress(f"LOC totals incomplete ({reason}); preserving last-known-good LOC totals")
     write_cache(cache_file, updated)
     return {"age_data": age_text(today), "repo_data": owned_count,
-            "contrib_data": len(contributed_repo_ids), "commit_data": len(unique_commits),
+            "contrib_data": contribution_count, "commit_data": commit_count,
             "star_data": stars, "follower_data": int(user["followers"]["totalCount"]),
-            "loc_add": added, "loc_del": deleted, "loc_data": added - deleted}
+            "loc_add": added, "loc_del": deleted, "loc_data": net,
+            "loc_complete": loc_complete, "history_complete": history_complete,
+            "missing_stats_count": missing_count, "commit_count_exact": history_complete}
 
 
 def diagnose(api: GitHub) -> None:

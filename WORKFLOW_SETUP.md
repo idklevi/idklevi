@@ -47,7 +47,7 @@ Repository listing uses `OWNER`, `COLLABORATOR` and `ORGANIZATION_MEMBER`. It do
 
 ## Cache and privacy
 
-Local cache is stored under `~/.cache/profile-readme/` (or `$XDG_CACHE_HOME`). It contains hashed repository IDs, commit IDs, additions/deletions, branch head IDs and resumable cursors. It is excluded from this repository. Corrupt or older schema cache is discarded and rebuilt. Each history page is written atomically. Changed heads trigger a full scan pinned to that immutable SHA: filtered history pages alone cannot prove that remaining ancestry is unchanged. Same-head runs use complete cache. Page budget is 1,000 per run and resumes next run.
+Local cache is stored under `~/.cache/profile-readme/` (or `$XDG_CACHE_HOME`). It contains hashed repository and commit IDs, available additions/deletions, missing-stat markers, branch head IDs and resumable cursors. It is excluded from this repository. Corrupt or older schema cache is discarded and rebuilt. Each history page is written atomically. Changed heads trigger a full scan pinned to that immutable SHA: filtered history pages alone cannot prove that remaining ancestry is unchanged. Same-head histories use cache; unresolved statistics get capped rechecks. Page budget is 1,000 per run and resumes next run.
 
 GitHub Actions does not cache history. CI cache writes stay in runner temporary storage and disappear after the run, avoiding public Actions cache exposure. CI logs use hashed repository IDs. Private repository statistics still appear only as aggregates in public SVGs; do not enable private metrics if aggregates themselves are sensitive. Tokens are read from `ACCESS_TOKEN` environment and never serialized or logged.
 
