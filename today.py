@@ -1,480 +1,760 @@
-import datetime
-from dateutil import relativedelta
-import requests
-import os
-from lxml import etree
-import time
+"""Build the profile SVGs from GitHub data without replacing good output on failure."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
 import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from zoneinfo import ZoneInfo
 
-# Fine-grained personal access token with All Repositories access:
-# Account permissions: read:Followers, read:Starring, read:Watching
-# Repository permissions: read:Commit statuses, read:Contents, read:Issues, read:Metadata, read:Pull Requests
-# Issues and pull requests permissions not needed at the moment, but may be used in the future
-HEADERS = {'authorization': 'token '+ os.environ['ACCESS_TOKEN']}
-USER_NAME = os.environ['USER_NAME'] # 'Andrew6rant'
-QUERY_COUNT = {'user_getter': 0, 'follower_getter': 0, 'graph_repos_stars': 0, 'recursive_loc': 0, 'graph_commits': 0, 'loc_query': 0}
-
-
-def daily_readme(birthday):
-    """
-    Returns the length of time since I was born
-    e.g. 'XX years, XX months, XX days'
-    """
-    diff = relativedelta.relativedelta(datetime.datetime.today(), birthday)
-    return '{} {}, {} {}, {} {}{}'.format(
-        diff.years, 'year' + format_plural(diff.years), 
-        diff.months, 'month' + format_plural(diff.months), 
-        diff.days, 'day' + format_plural(diff.days),
-        ' 🎂' if (diff.months == 0 and diff.days == 0) else '')
+import requests
 
 
-def format_plural(unit):
-    """
-    Returns a properly formatted number
-    e.g.
-    'day' + format_plural(diff.days) == 5
-    >>> '5 days'
-    'day' + format_plural(diff.days) == 1
-    >>> '1 day'
-    """
-    return 's' if unit != 1 else ''
+ROOT = Path(__file__).resolve().parent
+TEMPLATE = ROOT / "dark_mode.svg"
+LIGHT = ROOT / "light_mode.svg"
+CACHE_DIR = ROOT / "cache"
+API = "https://api.github.com/graphql"
+TIMEOUT = (5, 30)
+MAX_EXECUTION_SECONDS = 480
+HISTORY_PAGE_SIZE = 100
+MAX_HISTORY_PAGES = 1000
+CACHE_SCHEMA_VERSION = 2
+INDIA = ZoneInfo("Asia/Kolkata")
+SVG = "{http://www.w3.org/2000/svg}"
 
 
-def simple_request(func_name, query, variables):
-    """
-    Returns a request, or raises an Exception if the response does not succeed.
-    """
-    request = requests.post('https://api.github.com/graphql', json={'query': query, 'variables':variables}, headers=HEADERS)
-    if request.status_code == 200:
-        return request
-    raise Exception(func_name, ' has failed with a', request.status_code, request.text, QUERY_COUNT)
+class GitHubRequestError(RuntimeError):
+    pass
 
 
-def graph_commits(start_date, end_date):
-    """
-    Uses GitHub's GraphQL v4 API to return my total commit count
-    """
-    query_count('graph_commits')
-    query = '''
-    query($start_date: DateTime!, $end_date: DateTime!, $login: String!) {
-        user(login: $login) {
-            contributionsCollection(from: $start_date, to: $end_date) {
-                contributionCalendar {
-                    totalContributions
-                }
-            }
-        }
-    }'''
-    variables = {'start_date': start_date,'end_date': end_date, 'login': USER_NAME}
-    request = simple_request(graph_commits.__name__, query, variables)
-    return int(request.json()['data']['user']['contributionsCollection']['contributionCalendar']['totalContributions'])
+class GitHubTimeout(GitHubRequestError):
+    pass
 
 
-def graph_repos_stars(count_type, owner_affiliation, cursor=None, add_loc=0, del_loc=0):
-    """
-    Uses GitHub's GraphQL v4 API to return my total repository, star, or lines of code count.
-    """
-    query_count('graph_repos_stars')
-    query = '''
-    query ($owner_affiliation: [RepositoryAffiliation], $login: String!, $cursor: String) {
-        user(login: $login) {
-            repositories(first: 100, after: $cursor, ownerAffiliations: $owner_affiliation) {
-                totalCount
-                edges {
-                    node {
-                        ... on Repository {
-                            nameWithOwner
-                            stargazers {
-                                totalCount
-                            }
-                        }
-                    }
-                }
-                pageInfo {
-                    endCursor
-                    hasNextPage
-                }
-            }
-        }
-    }'''
-    variables = {'owner_affiliation': owner_affiliation, 'login': USER_NAME, 'cursor': cursor}
-    request = simple_request(graph_repos_stars.__name__, query, variables)
-    if request.status_code == 200:
-        if count_type == 'repos':
-            return request.json()['data']['user']['repositories']['totalCount']
-        elif count_type == 'stars':
-            return stars_counter(request.json()['data']['user']['repositories']['edges'])
+class GitHubPermissionError(GitHubRequestError):
+    pass
 
 
-def recursive_loc(owner, repo_name, data, cache_comment, addition_total=0, deletion_total=0, my_commits=0, cursor=None):
-    """
-    Uses GitHub's GraphQL v4 API and cursor pagination to fetch 100 commits from a repository at a time
-    """
-    query_count('recursive_loc')
-    query = '''
-    query ($repo_name: String!, $owner: String!, $cursor: String) {
-        repository(name: $repo_name, owner: $owner) {
-            defaultBranchRef {
-                target {
-                    ... on Commit {
-                        history(first: 100, after: $cursor) {
-                            totalCount
-                            edges {
-                                node {
-                                    ... on Commit {
-                                        committedDate
-                                    }
-                                    author {
-                                        user {
-                                            id
-                                        }
-                                    }
-                                    deletions
-                                    additions
-                                }
-                            }
-                            pageInfo {
-                                endCursor
-                                hasNextPage
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }'''
-    variables = {'repo_name': repo_name, 'owner': owner, 'cursor': cursor}
-    request = requests.post('https://api.github.com/graphql', json={'query': query, 'variables':variables}, headers=HEADERS) # I cannot use simple_request(), because I want to save the file before raising Exception
-    if request.status_code == 200:
-        if request.json()['data']['repository']['defaultBranchRef'] != None: # Only count commits if repo isn't empty
-            return loc_counter_one_repo(owner, repo_name, data, cache_comment, request.json()['data']['repository']['defaultBranchRef']['target']['history'], addition_total, deletion_total, my_commits)
-        else: return 0
-    force_close_file(data, cache_comment) # saves what is currently in the file before this program crashes
-    if request.status_code == 403:
-        raise Exception('Too many requests in a short amount of time!\nYou\'ve hit the non-documented anti-abuse limit!')
-    raise Exception('recursive_loc() has failed with a', request.status_code, request.text, QUERY_COUNT)
+class ExecutionDeadlineExceeded(GitHubTimeout):
+    pass
 
 
-def loc_counter_one_repo(owner, repo_name, data, cache_comment, history, addition_total, deletion_total, my_commits):
-    """
-    Recursively call recursive_loc (since GraphQL can only search 100 commits at a time) 
-    only adds the LOC value of commits authored by me
-    """
-    for node in history['edges']:
-        if node['node']['author']['user'] == OWNER_ID:
-            my_commits += 1
-            addition_total += node['node']['additions']
-            deletion_total += node['node']['deletions']
-
-    if history['edges'] == [] or not history['pageInfo']['hasNextPage']:
-        return addition_total, deletion_total, my_commits
-    else: return recursive_loc(owner, repo_name, data, cache_comment, addition_total, deletion_total, my_commits, history['pageInfo']['endCursor'])
+def progress(message: str) -> None:
+    print(message, flush=True)
 
 
-def loc_query(owner_affiliation, comment_size=0, force_cache=False, cursor=None, edges=[]):
-    """
-    Uses GitHub's GraphQL v4 API to query all the repositories I have access to (with respect to owner_affiliation)
-    Queries 60 repos at a time, because larger queries give a 502 timeout error and smaller queries send too many
-    requests and also give a 502 error.
-    Returns the total number of lines of code in all repositories
-    """
-    query_count('loc_query')
-    query = '''
-    query ($owner_affiliation: [RepositoryAffiliation], $login: String!, $cursor: String) {
-        user(login: $login) {
-            repositories(first: 60, after: $cursor, ownerAffiliations: $owner_affiliation) {
-            edges {
-                node {
-                    ... on Repository {
-                        nameWithOwner
-                        defaultBranchRef {
-                            target {
-                                ... on Commit {
-                                    history {
-                                        totalCount
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                pageInfo {
-                    endCursor
-                    hasNextPage
-                }
-            }
-        }
-    }'''
-    variables = {'owner_affiliation': owner_affiliation, 'login': USER_NAME, 'cursor': cursor}
-    request = simple_request(loc_query.__name__, query, variables)
-    if request.json()['data']['user']['repositories']['pageInfo']['hasNextPage']:   # If repository data has another page
-        edges += request.json()['data']['user']['repositories']['edges']            # Add on to the LoC count
-        return loc_query(owner_affiliation, comment_size, force_cache, request.json()['data']['user']['repositories']['pageInfo']['endCursor'], edges)
-    else:
-        return cache_builder(edges + request.json()['data']['user']['repositories']['edges'], comment_size, force_cache)
+def repository_label(repo: dict) -> str:
+    if os.environ.get("PROFILE_README_CI") == "1":
+        return hashlib.sha256(str(repo.get("id", "unknown")).encode()).hexdigest()[:12]
+    return repo.get("nameWithOwner", "unknown repository")
 
 
-def cache_builder(edges, comment_size, force_cache, loc_add=0, loc_del=0):
-    """
-    Checks each repository in edges to see if it has been updated since the last time it was cached
-    If it has, run recursive_loc on that repository to update the LOC count
-    """
-    cached = True # Assume all repositories are cached
-    filename = 'cache/'+hashlib.sha256(USER_NAME.encode('utf-8')).hexdigest()+'.txt' # Create a unique filename for each user
-    try:
-        with open(filename, 'r') as f:
-            data = f.readlines()
-    except FileNotFoundError: # If the cache file doesn't exist, create it
-        data = []
-        if comment_size > 0:
-            for _ in range(comment_size): data.append('This line is a comment block. Write whatever you want here.\n')
-        with open(filename, 'w') as f:
-            f.writelines(data)
+def age_text(today: dt.date | None = None) -> str:
+    today = today or dt.datetime.now(INDIA).date()
+    born = dt.date(2005, 9, 17)
+    years = today.year - born.year
+    months = today.month - born.month
+    days = today.day - born.day
+    if days < 0:
+        previous_month = today.replace(day=1) - dt.timedelta(days=1)
+        days += previous_month.day
+        months -= 1
+    if months < 0:
+        months += 12
+        years -= 1
+    birthday = " 🎂" if (today.month, today.day) == (9, 17) else ""
+    return (f"{years} year{'s' if years != 1 else ''}, "
+            f"{months} month{'s' if months != 1 else ''}, "
+            f"{days} day{'s' if days != 1 else ''}{birthday}")
 
-    if len(data)-comment_size != len(edges) or force_cache: # If the number of repos has changed, or force_cache is True
-        cached = False
-        flush_cache(edges, filename, comment_size)
-        with open(filename, 'r') as f:
-            data = f.readlines()
 
-    cache_comment = data[:comment_size] # save the comment block
-    data = data[comment_size:] # remove those lines
-    for index in range(len(edges)):
-        repo_hash, commit_count, *__ = data[index].split()
-        if repo_hash == hashlib.sha256(edges[index]['node']['nameWithOwner'].encode('utf-8')).hexdigest():
+class GitHub:
+    def __init__(self, token: str, login: str, session=None, sleep=time.sleep,
+                 deadline_seconds: float = MAX_EXECUTION_SECONDS, verbose: bool = False):
+        if not token:
+            raise RuntimeError("ACCESS_TOKEN is required; existing SVGs were preserved")
+        if not login:
+            raise RuntimeError("USER_NAME is required; existing SVGs were preserved")
+        self.login = login
+        self.session = session or requests.Session()
+        self.sleep = sleep
+        self.started = time.monotonic()
+        self.deadline = self.started + deadline_seconds
+        self.verbose = verbose
+        self.request_count = 0
+        self.rate_remaining = "unknown"
+        self.headers = {"Authorization": f"Bearer {token}",
+                        "Accept": "application/vnd.github+json"}
+
+    def query(self, query: str, variables: dict) -> dict:
+        last_error = None
+        terminal_error = None
+        for attempt in range(3):
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise ExecutionDeadlineExceeded("GitHub execution deadline reached")
+            connect_timeout = min(TIMEOUT[0], remaining / 2)
+            read_timeout = min(TIMEOUT[1], max(0.001, remaining - connect_timeout))
+            request_timeout = (connect_timeout, read_timeout)
+            started = time.monotonic()
             try:
-                if int(commit_count) != edges[index]['node']['defaultBranchRef']['target']['history']['totalCount']:
-                    # if commit count has changed, update loc for that repo
-                    owner, repo_name = edges[index]['node']['nameWithOwner'].split('/')
-                    loc = recursive_loc(owner, repo_name, data, cache_comment)
-                    data[index] = repo_hash + ' ' + str(edges[index]['node']['defaultBranchRef']['target']['history']['totalCount']) + ' ' + str(loc[2]) + ' ' + str(loc[0]) + ' ' + str(loc[1]) + '\n'
-            except TypeError: # If the repo is empty
-                data[index] = repo_hash + ' 0 0 0 0\n'
-    with open(filename, 'w') as f:
-        f.writelines(cache_comment)
-        f.writelines(data)
-    for line in data:
-        loc = line.split()
-        loc_add += int(loc[3])
-        loc_del += int(loc[4])
-    return [loc_add, loc_del, loc_add - loc_del, cached]
+                if self.verbose:
+                    progress(f"GraphQL request attempt {attempt + 1}/3 ({len(query)} query characters)")
+                response = self.session.post(API, json={"query": query, "variables": variables},
+                                             headers=self.headers, timeout=request_timeout)
+                elapsed = time.monotonic() - started
+                self.request_count += 1
+                self.rate_remaining = response.headers.get("X-RateLimit-Remaining", "unknown")
+                progress(f"API response {self.request_count}: {elapsed:.2f}s; rate remaining "
+                         f"{self.rate_remaining}; elapsed {time.monotonic() - self.started:.1f}s")
+                if response.status_code in (403, 429):
+                    try:
+                        detail = str(response.json()).lower()
+                    except (ValueError, TypeError):
+                        detail = ""
+                    limited = (response.status_code == 429
+                               or response.headers.get("X-RateLimit-Remaining") == "0"
+                               or "rate limit" in detail or "abuse detection" in detail)
+                    if limited:
+                        retry_after = response.headers.get("Retry-After")
+                        reset_at = response.headers.get("X-RateLimit-Reset")
+                        wait = max(1, int(retry_after)) if retry_after else max(
+                            1, int(reset_at) - int(time.time())) if reset_at else 1
+                        last_error = GitHubRequestError(f"GitHub rate limit; retry after {wait}s")
+                        if attempt < 2:
+                            remaining = self.deadline - time.monotonic()
+                            if remaining <= 0:
+                                raise ExecutionDeadlineExceeded("GitHub execution deadline reached")
+                            if wait >= remaining:
+                                raise ExecutionDeadlineExceeded("GitHub rate-limit wait exceeds execution deadline")
+                            progress(f"Rate limited; waiting {wait:.1f}s")
+                            self.sleep(wait)
+                            continue
+                        break
+                    if response.status_code in (400, 401, 403, 404, 422):
+                        raise GitHubPermissionError(
+                            f"GitHub rejected request with HTTP {response.status_code}")
+                response.raise_for_status()
+                payload = response.json()
+                if payload.get("errors"):
+                    messages = "; ".join(str(error.get("message", "unknown error"))
+                                           for error in payload["errors"])
+                    lowered = messages.lower()
+                    if any(term in lowered for term in ("not authorized", "permission", "resource not accessible",
+                                                         "bad credentials", "requires authentication")):
+                        raise GitHubPermissionError("GitHub permission error: " + messages)
+                    if "rate limit" in lowered:
+                        last_error = GitHubRequestError("GitHub GraphQL rate limit")
+                        if attempt < 2:
+                            retry_after = response.headers.get("Retry-After")
+                            reset_at = response.headers.get("X-RateLimit-Reset")
+                            wait = max(1, int(retry_after)) if retry_after else max(
+                                1, int(reset_at) - int(time.time())) if reset_at else 2 ** attempt
+                            remaining = self.deadline - time.monotonic()
+                            if wait >= remaining:
+                                raise ExecutionDeadlineExceeded("GitHub rate-limit wait exceeds execution deadline")
+                            progress(f"Rate limited; waiting {wait:.1f}s")
+                            self.sleep(wait)
+                            continue
+                        break
+                    terminal_error = GitHubRequestError("GitHub GraphQL error: " + messages)
+                    break
+                if not isinstance(payload.get("data"), dict):
+                    raise GitHubRequestError("GitHub returned no GraphQL data")
+                return payload["data"]
+            except (GitHubPermissionError, GitHubRequestError):
+                raise
+            except requests.Timeout as exc:
+                last_error = exc
+                if attempt < 2:
+                    progress(f"Request timed out; retry {attempt + 1}/2")
+                    self.sleep(min(2 ** attempt, max(0, self.deadline - time.monotonic())))
+            except (requests.RequestException, ValueError) as exc:
+                last_error = exc
+                if attempt < 2:
+                    progress(f"Request failed; retry {attempt + 1}/2 ({type(exc).__name__})")
+                    self.sleep(min(2 ** attempt, max(0, self.deadline - time.monotonic())))
+        if isinstance(last_error, requests.Timeout):
+            raise GitHubTimeout("GitHub request timed out after bounded retries") from last_error
+        if terminal_error is not None:
+            raise terminal_error
+        if isinstance(last_error, requests.RequestException):
+            response = getattr(last_error, "response", None)
+            if response is not None and response.status_code in (400, 401, 403, 404, 422):
+                raise GitHubPermissionError(f"GitHub rejected request with HTTP {response.status_code}") from last_error
+            if response is not None and response.status_code in (500, 502, 503, 504):
+                raise GitHubTimeout(f"GitHub server returned HTTP {response.status_code} after retries") from last_error
+        raise GitHubRequestError(f"GitHub request failed after retries: {last_error}") from last_error
+
+    def profile(self) -> dict:
+        try:
+            data = self.query("query{viewer{login id createdAt followers{totalCount}}}", {})
+        except GitHubRequestError as exc:
+            progress(f"Authentication: FAILED ({type(exc).__name__})")
+            raise
+        user = data.get("viewer")
+        if not user:
+            progress("Authentication: FAILED; GitHub returned no viewer")
+            raise GitHubPermissionError("GitHub did not return authenticated viewer")
+        if user.get("login", "").casefold() != self.login.casefold():
+            progress("Authentication: FAILED; configured login does not match token identity")
+            raise GitHubPermissionError("Authenticated GitHub account does not match USER_NAME")
+        progress(f"Authentication: OK as {self.login}; rate remaining {self.rate_remaining}; "
+                 f"elapsed {time.monotonic() - self.started:.1f}s")
+        return user
+
+    def repositories(self) -> list[dict]:
+        query = """query($login:String!,$cursor:String){user(login:$login){repositories(first:100,after:$cursor,ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){nodes{id nameWithOwner isOwnedByViewer isArchived stargazerCount defaultBranchRef{name target{... on Commit{oid}}}} pageInfo{hasNextPage endCursor}}}}"""
+        repos, cursor, seen = [], None, set()
+        while True:
+            data = self.query(query, {"login": self.login, "cursor": cursor})
+            connection = (data.get("user") or {}).get("repositories")
+            if connection is None:
+                raise GitHubRequestError("GitHub returned no repository data")
+            repos.extend(connection.get("nodes") or [])
+            page = connection["pageInfo"]
+            if not page["hasNextPage"]:
+                progress(f"Repositories discovered: {len(repos)}; elapsed "
+                         f"{time.monotonic() - self.started:.1f}s")
+                return repos
+            cursor = page["endCursor"]
+            if not cursor or cursor in seen:
+                raise GitHubRequestError("Invalid or repeated repository cursor")
+            seen.add(cursor)
+
+    def diagnostic_history(self, repo: dict, user_id: str) -> None:
+        owner, name = repo["nameWithOwner"].split("/", 1)
+        query = """query($owner:String!,$name:String!,$head:GitObjectID!,$author:CommitAuthor!){repository(owner:$owner,name:$name){object(oid:$head){... on Commit{history(first:1,author:$author){edges{node{oid}} pageInfo{hasNextPage}}}}}}"""
+        head = repo["defaultBranchRef"]["target"]["oid"]
+        data = self.query(query, {"owner": owner, "name": name, "head": head,
+                                  "author": {"id": user_id}})
+        repository = data.get("repository")
+        if not repository:
+            raise GitHubRequestError(f"Diagnostic repository query failed for {repo['nameWithOwner']}")
+        history = ((repository.get("object") or {}).get("history"))
+        progress(f"Diagnostic history query: OK for {repository_label(repo)}; authored commits found "
+                 f"{len((history or {}).get('edges') or [])}")
+
+    def repo_history(self, repo: dict, user_id: str, entry: dict, persist) -> dict[str, list[int]]:
+        branch = repo.get("defaultBranchRef")
+        if not branch or not (branch.get("target") or {}).get("oid"):
+            entry.update({"head": None, "commits": {}, "order": [], "pending": None})
+            persist()
+            return {}
+        owner, name = repo["nameWithOwner"].split("/", 1)
+        query = """query($owner:String!,$name:String!,$head:GitObjectID!,$author:CommitAuthor!,$cursor:String,$pageSize:Int!){repository(owner:$owner,name:$name){object(oid:$head){... on Commit{history(first:$pageSize,after:$cursor,author:$author){edges{node{oid additions deletions}} pageInfo{hasNextPage endCursor}}}}}}"""
+        pending = entry.get("pending")
+        candidate = (pending or {}).get("head") or branch["target"]["oid"]
+        if not pending or pending.get("head") != candidate:
+            old_order, old_commits = entry.get("order") or [], entry.get("commits") or {}
+            pending = {"head": candidate, "mode": "full",
+                       "base_order": old_order, "base_commits": old_commits,
+                       "order": [], "commits": {}, "cursor": None, "seen": [],
+                       "page_size": HISTORY_PAGE_SIZE, "pages": 0}
+            entry["pending"] = pending
+            persist()
+        cursors = set(pending.get("seen") or [])
+        while True:
+            cursor = pending.get("cursor")
+            if cursor is not None and cursor in cursors:
+                raise GitHubRequestError(f"Repeated history cursor for {repository_label(repo)}")
+            variables = {"owner": owner, "name": name, "head": candidate,
+                         "author": {"id": user_id},
+                         "cursor": cursor, "pageSize": pending["page_size"]}
+            if pending.get("pages", 0) >= MAX_HISTORY_PAGES:
+                progress(f"{repository_label(repo)}: page budget reached; checkpoint saved for next run")
+                persist()
+                return pending["commits"]
+            try:
+                data = self.query(query, variables)
+            except GitHubTimeout:
+                if pending["page_size"] <= 10:
+                    raise
+                pending["page_size"] = max(10, pending["page_size"] // 2)
+                progress(f"{repository_label(repo)}: reducing history page size to {pending['page_size']}")
+                persist()
+                continue
+            if cursor is not None:
+                cursors.add(cursor)
+            repo_data = data.get("repository")
+            history = ((repo_data or {}).get("object") or {}).get("history")
+            if history is None:
+                if not repo_data:
+                    raise GitHubPermissionError(f"Repository is unavailable: {repository_label(repo)}")
+                raise GitHubRequestError(f"Pinned commit is unavailable for {repository_label(repo)}")
+            pending["pages"] = pending.get("pages", 0) + 1
+            for edge in history.get("edges") or []:
+                node = edge.get("node") or {}
+                commit_key = hashlib.sha256(node["oid"].encode()).hexdigest()
+                if commit_key in pending["commits"]:
+                    continue
+                if node.get("additions") is None or node.get("deletions") is None:
+                    raise GitHubRequestError(f"GitHub returned incomplete commit stats for {repository_label(repo)}")
+                pending["commits"][commit_key] = [int(node["additions"]), int(node["deletions"])]
+                pending["order"].append(commit_key)
+            progress(f"{repository_label(repo)}: history pages fetched {pending['pages']}; "
+                     f"authored commits discovered {len(pending['order'])}; "
+                     f"elapsed {time.monotonic() - self.started:.1f}s")
+            page = history["pageInfo"]
+            if not page["hasNextPage"]:
+                entry.update({"head": candidate, "commits": pending["commits"],
+                              "order": pending["order"], "pending": None})
+                persist()
+                progress(f"{repository_label(repo)}: history complete; "
+                         f"{len(pending['order'])} authored commits")
+                return entry["commits"]
+            end_cursor = page["endCursor"]
+            if not end_cursor or end_cursor == cursor or end_cursor in cursors:
+                raise GitHubRequestError(f"Invalid or repeated history cursor for {repository_label(repo)}")
+            pending["seen"] = list(cursors)
+            pending["cursor"] = end_cursor
+            entry["pending"] = pending
+            persist()
 
 
-def flush_cache(edges, filename, comment_size):
-    """
-    Wipes the cache file
-    This is called when the number of repositories changes or when the file is first created
-    """
-    with open(filename, 'r') as f:
-        data = []
-        if comment_size > 0:
-            data = f.readlines()[:comment_size] # only save the comment
-    with open(filename, 'w') as f:
-        f.writelines(data)
-        for node in edges:
-            f.write(hashlib.sha256(node['node']['nameWithOwner'].encode('utf-8')).hexdigest() + ' 0 0 0 0\n')
+def cache_path(login: str) -> Path:
+    if os.environ.get("PROFILE_README_CI") == "1":
+        return Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "profile-readme-cache" / "history.json"
+    local_cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return local_cache / "profile-readme" / (hashlib.sha256(login.encode()).hexdigest() + ".json")
 
 
-def add_archive():
-    """
-    Several repositories I have contributed to have since been deleted.
-    This function adds them using their last known data
-    """
-    with open('cache/repository_archive.txt', 'r') as f:
-        data = f.readlines()
-    old_data = data
-    data = data[7:len(data)-3] # remove the comment block    
-    added_loc, deleted_loc, added_commits = 0, 0, 0
-    contributed_repos = len(data)
-    for line in data:
-        repo_hash, total_commits, my_commits, *loc = line.split()
-        added_loc += int(loc[0])
-        deleted_loc += int(loc[1])
-        if (my_commits.isdigit()): added_commits += int(my_commits)
-    added_commits += int(old_data[-1].split()[4][:-1])
-    return [added_loc, deleted_loc, added_loc - deleted_loc, added_commits, contributed_repos]
-
-def force_close_file(data, cache_comment):
-    """
-    Forces the file to close, preserving whatever data was written to it
-    This is needed because if this function is called, the program would've crashed before the file is properly saved and closed
-    """
-    filename = 'cache/'+hashlib.sha256(USER_NAME.encode('utf-8')).hexdigest()+'.txt'
-    with open(filename, 'w') as f:
-        f.writelines(cache_comment)
-        f.writelines(data)
-    print('There was an error while writing to the cache file. The file,', filename, 'has had the partial data saved and closed.')
-
-
-def stars_counter(data):
-    """
-    Count total stars in repositories owned by me
-    """
-    total_stars = 0
-    for node in data: total_stars += node['node']['stargazers']['totalCount']
-    return total_stars
-
-
-def svg_overwrite(filename, age_data, commit_data, star_data, repo_data, contrib_data, follower_data, loc_data):
-    """
-    Parse SVG files and update elements with my age, commits, stars, repositories, and lines written
-    """
-    tree = etree.parse(filename)
-    root = tree.getroot()
-    justify_format(root, 'age_data', age_data, 22)
-    justify_format(root, 'commit_data', commit_data, 22)
-    justify_format(root, 'star_data', star_data, 14)
-    justify_format(root, 'repo_data', repo_data, 6)
-    justify_format(root, 'contrib_data', contrib_data)
-    justify_format(root, 'follower_data', follower_data, 10)
-    justify_format(root, 'loc_data', loc_data[2], 9)
-    justify_format(root, 'loc_add', loc_data[0])
-    justify_format(root, 'loc_del', loc_data[1], 7)
-    tree.write(filename, encoding='utf-8', xml_declaration=True)
+def read_cache(path: Path) -> dict:
+    try:
+        result = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(result, dict) or result.get("schema_version") != CACHE_SCHEMA_VERSION:
+            return {}
+        entries = result.get("repositories")
+        if not isinstance(entries, dict):
+            return {}
+        valid = {}
+        for repo_id, value in entries.items():
+            if not isinstance(value, dict) or not isinstance(value.get("commits"), dict):
+                continue
+            commits = value["commits"]
+            order = value.get("order")
+            if not isinstance(order, list) or set(order) != set(commits):
+                continue
+            if any(not isinstance(stats, list) or len(stats) != 2
+                   or any(not isinstance(number, int) or number < 0 for number in stats)
+                   for stats in commits.values()):
+                continue
+            pending = value.get("pending")
+            if pending:
+                if (not isinstance(pending, dict) or not pending.get("head")
+                        or not isinstance(pending.get("commits"), dict)
+                        or not isinstance(pending.get("order"), list)
+                        or set(pending["order"]) != set(pending["commits"])
+                        or not isinstance(pending.get("cursor"), (str, type(None)))
+                        or not isinstance(pending.get("pages"), int)
+                        or not isinstance(pending.get("page_size"), int)):
+                    continue
+                if any(not isinstance(stats, list) or len(stats) != 2
+                       or any(not isinstance(number, int) or number < 0 for number in stats)
+                       for stats in pending["commits"].values()):
+                    continue
+            valid[str(repo_id)] = value
+        return valid
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
 
 
-def justify_format(root, element_id, new_text, length=0):
-    """
-    Updates and formats the text of the element, and modifes the amount of dots in the previous element to justify the new text on the svg
-    """
-    if isinstance(new_text, int):
-        new_text = f"{'{:,}'.format(new_text)}"
-    new_text = str(new_text)
-    find_and_replace(root, element_id, new_text)
-    just_len = max(0, length - len(new_text))
-    if just_len <= 2:
-        dot_map = {0: '', 1: ' ', 2: '. '}
-        dot_string = dot_map[just_len]
-    else:
-        dot_string = ' ' + ('.' * just_len) + ' '
-    find_and_replace(root, f"{element_id}_dots", dot_string)
+def atomic_write(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
-def find_and_replace(root, element_id, new_text):
-    """
-    Finds the element in the SVG file and replaces its text with a new value
-    """
+def write_cache(path: Path, repositories: dict) -> None:
+    atomic_write(path, json.dumps({"schema_version": CACHE_SCHEMA_VERSION,
+                                   "repositories": repositories},
+                                  sort_keys=True, indent=2) + "\n")
+
+
+def metrics_from_github(api: GitHub, today: dt.date | None = None) -> dict:
+    user = api.profile()
+    repos = api.repositories()
+    cache_file = cache_path(api.login)
+    cache = read_cache(cache_file)
+    updated = dict(cache)
+    active_repo_ids = set()
+    owned_count = stars = 0
+    for index, repo in enumerate(repos, start=1):
+        if time.monotonic() >= api.deadline:
+            raise ExecutionDeadlineExceeded("GitHub execution deadline reached")
+            if not repo:
+                raise GitHubRequestError("GitHub returned a null repository entry")
+        label = repository_label(repo)
+        repo_id = hashlib.sha256(str(repo["id"]).encode()).hexdigest()
+        active_repo_ids.add(repo_id)
+        branch_ref = repo.get("defaultBranchRef")
+        if branch_ref is not None:
+            oid = ((branch_ref.get("target") or {}).get("oid"))
+            if not oid:
+                raise GitHubRequestError(f"GitHub returned no default branch head for {repo['nameWithOwner']}")
+            head = hashlib.sha256(oid.encode()).hexdigest()
+        else:
+            head = None
+        existing = cache.get(repo_id, {})
+        entry = dict(existing)
+        updated[repo_id] = entry
+        percentage = index * 100 / max(1, len(repos))
+        if head is None:
+            state = "hit" if "head" in entry and not entry.get("pending") else "miss"
+            progress(f"Repository {index}/{len(repos)} ({percentage:.1f}%): "
+                     f"{label}; empty repository; cache {state}")
+            commit_stats = {}
+            entry.update({"head": None, "commits": {}, "order": [], "pending": None})
+        elif repo.get("isArchived"):
+            commit_stats = existing.get("commits", {})
+            progress(f"Repository {index}/{len(repos)} ({percentage:.1f}%): "
+                     f"{label}; archived repository; cached history retained")
+            if not entry:
+                entry.update({"head": head, "commits": {}, "order": [], "branch": repo["defaultBranchRef"].get("name")})
+        elif ("head" in entry and entry.get("head") == head and not entry.get("pending")
+              and entry.get("branch") == repo["defaultBranchRef"].get("name")):
+            commit_stats = existing.get("commits", {})
+            progress(f"Repository {index}/{len(repos)} ({percentage:.1f}%): "
+                     f"{label}; cache hit; {len(commit_stats)} authored commits; "
+                     f"elapsed {time.monotonic() - api.started:.1f}s")
+        else:
+            pending_head = (entry.get("pending") or {}).get("head")
+            state = "resume" if pending_head == repo["defaultBranchRef"]["target"]["oid"] else "miss"
+            progress(f"Repository {index}/{len(repos)} ({percentage:.1f}%): "
+                     f"{label}; cache {state}; elapsed {time.monotonic() - api.started:.1f}s")
+
+            def persist() -> None:
+                snapshot = {key: dict(value) for key, value in updated.items()}
+                snapshot[repo_id] = entry
+                write_cache(cache_file, snapshot)
+
+            commit_stats = api.repo_history(repo, user["id"], entry, persist)
+        # Publish only histories that reached a final page.
+        if entry.get("pending"):
+            commit_stats = {}
+        else:
+            entry.update({"head": head, "commits": commit_stats})
+            if branch_ref is not None:
+                entry["branch"] = branch_ref.get("name")
+        updated[repo_id] = entry
+        if repo.get("isOwnedByViewer"):
+            owned_count += 1
+            if repo.get("stargazerCount") is None:
+                raise GitHubRequestError("GitHub returned no repository star count")
+            stars += int(repo["stargazerCount"])
+    unique_commits = {}
+    contributed_repo_ids = set()
+    # Repositories absent from authenticated discovery may be deleted or inaccessible.
+    # Remove them from current aggregate metrics and cache.
+    for repo_id in list(updated):
+        if repo_id not in active_repo_ids:
+            del updated[repo_id]
+    for repo_id, cached_repo in updated.items():
+        if cached_repo.get("commits"):
+            contributed_repo_ids.add(repo_id)
+    # Deduplicate commits that also appear in repository forks.
+    for cached_repo in updated.values():
+        unique_commits.update(cached_repo.get("commits", {}))
+    added = sum(stats[0] for stats in unique_commits.values())
+    deleted = sum(stats[1] for stats in unique_commits.values())
+    write_cache(cache_file, updated)
+    return {"age_data": age_text(today), "repo_data": owned_count,
+            "contrib_data": len(contributed_repo_ids), "commit_data": len(unique_commits),
+            "star_data": stars, "follower_data": int(user["followers"]["totalCount"]),
+            "loc_add": added, "loc_del": deleted, "loc_data": added - deleted}
+
+
+def diagnose(api: GitHub) -> None:
+    user = api.profile()
+    repos = api.repositories()
+    candidate = next((repo for repo in repos if repo and repo.get("defaultBranchRef")), None)
+    if candidate is None:
+        progress("Diagnostic stopped: no non-empty repository is available for a history query")
+        return
+    api.diagnostic_history(candidate, user["id"])
+    progress(f"Diagnostic complete; elapsed {time.monotonic() - api.started:.1f}s")
+
+
+def replace_text(root: ET.Element, element_id: str, value: str) -> None:
     element = root.find(f".//*[@id='{element_id}']")
-    if element is not None:
-        element.text = new_text
+    if element is None:
+        raise ValueError(f"Required SVG element missing: {element_id}")
+    element.text = value
 
 
-def commit_counter(comment_size):
-    """
-    Counts up my total commits, using the cache file created by cache_builder.
-    """
-    total_commits = 0
-    filename = 'cache/'+hashlib.sha256(USER_NAME.encode('utf-8')).hexdigest()+'.txt' # Use the same filename as cache_builder
-    with open(filename, 'r') as f:
-        data = f.readlines()
-    cache_comment = data[:comment_size] # save the comment block
-    data = data[comment_size:] # remove those lines
-    for line in data:
-        total_commits += int(line.split()[2])
-    return total_commits
+def align_value(root: ET.Element, element_id: str, boundary: float) -> None:
+    node = root.find(f".//*[@id='{element_id}']")
+    if node is None:
+        raise ValueError(f"Required SVG element missing: {element_id}")
+    node.set("text-anchor", "end")
+    node.set("x", f"{boundary:g}")
 
 
-def user_getter(username):
-    """
-    Returns the account ID and creation time of the user
-    """
-    query_count('user_getter')
-    query = '''
-    query($login: String!){
-        user(login: $login) {
-            id
-            createdAt
-        }
-    }'''
-    variables = {'login': username}
-    request = simple_request(user_getter.__name__, query, variables)
-    return {'id': request.json()['data']['user']['id']}, request.json()['data']['user']['createdAt']
+def render_svg(template: str, metrics: dict, theme: str) -> str:
+    root = ET.fromstring(template)
+    # Required fields must all exist; never silently produce partial statistics.
+    fields = ("age_data", "repo_data", "contrib_data", "commit_data", "star_data",
+              "follower_data", "loc_data", "loc_add", "loc_del")
+    for key in fields:
+        value = metrics[key]
+        rendered = f"{value:,}" if isinstance(value, int) else str(value)
+        value_node = root.find(f".//*[@id='{key}']")
+        if value_node is None:
+            raise ValueError(f"Required SVG element missing: {key}")
+        replace_text(root, key, rendered)
+    if root.find(f".//*[@id='loc_del_dots']") is None:
+        raise ValueError("Required SVG element missing: loc_del_dots")
+    replace_text(root, "loc_del_dots", " ")
 
-def follower_getter(username):
-    """
-    Returns the number of followers of the user
-    """
-    query_count('follower_getter')
-    query = '''
-    query($login: String!){
-        user(login: $login) {
-            followers {
-                totalCount
-            }
-        }
-    }'''
-    request = simple_request(follower_getter.__name__, query, {'login': username})
-    return int(request.json()['data']['user']['followers']['totalCount'])
+    right = 1345
+    advance = 9.6
+    align_value(root, "age_data", right)
+    for value_id in ("os_value", "host_value", "kernel_value", "programming_value", "real_value",
+                     "build_value", "explore_value", "email_value", "linkedin_value", "discord_value",
+                     "star_data", "follower_data"):
+        if root.find(f".//*[@id='{value_id}']") is not None:
+            align_value(root, value_id, right)
+
+    # Fit separator dots using the complete row's fixed rendered text.
+    rows = (("os_dots", "os_value"), ("uptime_dots", "age_data"),
+            ("host_dots", "host_value"), ("kernel_dots", "kernel_value"),
+            ("programming_dots", "programming_value"), ("real_dots", "real_value"),
+            ("build_dots", "build_value"), ("explore_dots", "explore_value"),
+            ("email_dots", "email_value"), ("linkedin_dots", "linkedin_value"),
+            ("discord_dots", "discord_value"), ("star_data_dots", "star_data"),
+            ("follower_data_dots", "follower_data"))
+    minimum_width = right
+    for dots_id, value_id in rows:
+        dots = root.find(f".//*[@id='{dots_id}']")
+        value = root.find(f".//*[@id='{value_id}']")
+        if dots is None or value is None:
+            continue
+        owner = next(parent for parent in root.iter() if dots in list(parent))
+        siblings = list(owner)
+        dot_index, value_index = siblings.index(dots), siblings.index(value)
+        row_start = max((i for i, node in enumerate(siblings[:dot_index]) if node.get("x") is not None), default=-1)
+        prefix = ((owner.text or "") if row_start < 0 else "") + "".join(
+            (s.text or "") + (s.tail or "") for s in siblings[row_start + 1:dot_index])
+        suffix = "".join((s.text or "") + (s.tail or "") for s in siblings[dot_index + 1:value_index])
+        minimum_width = max(minimum_width, 390 + (len(prefix) + len(suffix) + len(value.text or "") + 1) * advance)
+    loc_dots = root.find(".//*[@id='loc_data_dots']")
+    loc_row = next(text for text in root.findall(f"{SVG}text")
+                   if any(node.get("id") == "loc_data_dots" for node in text.iter()))
+    children = list(loc_row)
+    loc_dot_index = children.index(loc_dots)
+    close = root.find(".//*[@id='loc_close']")
+    row_start = max((i for i, node in enumerate(children[:loc_dot_index]) if node.get("x") is not None), default=-1)
+    loc_prefix = ((loc_row.text or "") if row_start < 0 else "") + "".join(
+        (node.text or "") + (node.tail or "") for node in children[row_start + 1:loc_dot_index])
+    loc_suffix = "".join((node.text or "") + (node.tail or "")
+                          for node in children[loc_dot_index + 1:] if node is not close)
+    close_length = len(close.text or "") if close is not None else 0
+    minimum_width = max(minimum_width, 390 + (len(loc_prefix) + len(loc_suffix) + close_length + 1) * advance)
+    right = max(right, math.ceil(minimum_width))
+    for dots_id, value_id in rows:
+        dots = root.find(f".//*[@id='{dots_id}']")
+        value = root.find(f".//*[@id='{value_id}']")
+        if dots is None or value is None:
+            continue
+        owner = next(parent for parent in root.iter() if dots in list(parent))
+        siblings = list(owner)
+        dot_index = siblings.index(dots)
+        value_index = siblings.index(value)
+        row_start = max((i for i, node in enumerate(siblings[:dot_index]) if node.get("x") is not None), default=-1)
+        prefix = ((owner.text or "") if row_start < 0 else "") + "".join(
+            (s.text or "") + (s.tail or "") for s in siblings[row_start + 1:dot_index])
+        suffix = "".join((s.text or "") + (s.tail or "") for s in siblings[dot_index + 1:value_index])
+        dots.text = "." * max(1, int((right - 390) / advance - len(prefix) - len(suffix)
+                                     - len(value.text or "")))
+
+    # Stretch each section rule to the same panel boundary.
+    for separator_id, title in (("profile_separator", "idklevi "),
+                                ("contact_separator", "- Contact "),
+                                ("stats_separator", "- GitHub Stats ")):
+        separator = root.find(f".//*[@id='{separator_id}']")
+        if separator is not None:
+            separator.text = "-" * max(1, int(round((right - 390) / advance)) - len(title))
+            if separator.tail and separator.tail.startswith(" "):
+                separator.tail = separator.tail[1:]
+
+    # Reserve final edge for closing parenthesis and fit all dynamic LOC punctuation before it.
+    if close is not None:
+        close.set("x", str(right))
+        close.set("text-anchor", "end")
+    loc_dots.text = "." * max(1, int((right - 390) / advance - len(loc_prefix) - len(loc_suffix)
+                                     - close_length))
+
+    # Keep common panel edge inside rounded background with responsive SVG scaling.
+    width = right + 35
+    root.set("viewBox", f"0 0 {width:.0f} 530")
+    root.set("width", f"{width:.0f}px")
+    root.set("height", "530px")
+    root.set("preserveAspectRatio", "xMinYMin meet")
+    root.set("font-family", "'Courier New', Consolas, 'Liberation Mono', monospace")
+    root.set("font-size", "16px")
+    for text in root.findall(f"{SVG}text"):
+        text.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    background = root.find(f"{SVG}rect")
+    if background is None:
+        raise ValueError("Required SVG rounded background is missing")
+    background.set("width", f"{width:.0f}px")
+    palette = ({"#161b22": "#f6f8fa", "#c9d1d9": "#24292f", "#ffa657": "#953800",
+                "#a5d6ff": "#0a3069", "#3fb950": "#1a7f37", "#f85149": "#cf222e",
+                "#616e7f": "#57606a"} if theme == "light" else {})
+    for node in root.iter():
+        fill = node.get("fill")
+        if fill in palette:
+            node.set("fill", palette[fill])
+        if node.text:
+            for dark, light in palette.items():
+                node.text = node.text.replace(dark, light)
+    ET.register_namespace("", SVG[1:-1])
+    output = ET.tostring(root, encoding="unicode", xml_declaration=True)
+    ET.fromstring(output)
+    return output + "\n"
 
 
-def query_count(funct_id):
-    """
-    Counts how many times the GitHub GraphQL API is called
-    """
-    global QUERY_COUNT
-    QUERY_COUNT[funct_id] += 1
+def existing_metrics() -> dict:
+    root = ET.parse(TEMPLATE).getroot()
+    values = {}
+    for key in ("age_data", "repo_data", "contrib_data", "commit_data", "star_data",
+                "follower_data", "loc_data", "loc_add", "loc_del"):
+        node = root.find(f".//*[@id='{key}']")
+        if node is None or node.text is None:
+            raise ValueError(f"Required SVG element missing: {key}")
+        raw = node.text.strip()
+        values[key] = raw if key == "age_data" else int(raw.replace(",", ""))
+    return values
 
 
-def perf_counter(funct, *args):
-    """
-    Calculates the time it takes for a function to run
-    Returns the function result and the time differential
-    """
-    start = time.perf_counter()
-    funct_return = funct(*args)
-    return funct_return, time.perf_counter() - start
+def canonical_templates() -> tuple[str, str]:
+    dark = TEMPLATE.read_text(encoding="utf-8")
+    dark = dark.replace("Windows 11, Android 16, Arch Linux", "macOS, Android 16, Arch Linux")
+    root = ET.fromstring(dark)
+    palette = {"#161b22": "#f6f8fa", "#c9d1d9": "#24292f", "#ffa657": "#953800",
+               "#a5d6ff": "#0a3069", "#3fb950": "#1a7f37", "#f85149": "#cf222e",
+               "#616e7f": "#57606a"}
+    for node in root.iter():
+        if node.get("fill") in palette:
+            node.set("fill", palette[node.get("fill")])
+        if node.text:
+            for dark_color, light_color in palette.items():
+                node.text = node.text.replace(dark_color, light_color)
+    light = ET.tostring(root, encoding="unicode", xml_declaration=True) + "\n"
+    return dark, light
 
 
-def formatter(query_type, difference, funct_return=False, whitespace=0):
-    """
-    Prints a formatted time differential
-    Returns formatted result if whitespace is specified, otherwise returns raw result
-    """
-    print('{:<23}'.format('   ' + query_type + ':'), sep='', end='')
-    print('{:>12}'.format('%.4f' % difference + ' s ')) if difference > 1 else print('{:>12}'.format('%.4f' % (difference * 1000) + ' ms'))
-    if whitespace:
-        return f"{'{:,}'.format(funct_return): <{whitespace}}"
-    return funct_return
+def template_with_metrics(metrics: dict, theme: str) -> str:
+    dark, _ = canonical_templates()
+    rendered = render_svg(dark, metrics, "dark")
+    if theme == "dark":
+        return rendered
+    root = ET.fromstring(rendered)
+    palette = {"#161b22": "#f6f8fa", "#c9d1d9": "#24292f", "#ffa657": "#953800",
+               "#a5d6ff": "#0a3069", "#3fb950": "#1a7f37", "#f85149": "#cf222e",
+               "#616e7f": "#57606a"}
+    for node in root.iter():
+        if node.get("fill") in palette:
+            node.set("fill", palette[node.get("fill")])
+        if node.text:
+            for dark_color, light_color in palette.items():
+                node.text = node.text.replace(dark_color, light_color)
+    ET.register_namespace("", SVG[1:-1])
+    result = ET.tostring(root, encoding="unicode", xml_declaration=True)
+    ET.fromstring(result)
+    return result + "\n"
 
 
-if __name__ == '__main__':
-    """
-    Neeraj Rajeev (idklevi), 2022-2025
-    """
-    print('Calculation times:')
-    # define global variable for owner ID and calculate user's creation date
-    # e.g {'id': 'MDQ6VXNlcjU3MzMxMTM0'} and 2019-11-03T21:15:07Z for username 'idklevi'
-    user_data, user_time = perf_counter(user_getter, USER_NAME)
-    OWNER_ID, acc_date = user_data
-    formatter('account data', user_time)
-    age_data, age_time = perf_counter(daily_readme, datetime.datetime(2005, 9, 17))
-    formatter('age calculation', age_time)
-    total_loc, loc_time = perf_counter(loc_query, ['OWNER', 'COLLABORATOR', 'ORGANIZATION_MEMBER'], 7)
-    formatter('LOC (cached)', loc_time) if total_loc[-1] else formatter('LOC (no cache)', loc_time)
-    commit_data, commit_time = perf_counter(commit_counter, 7)
-    star_data, star_time = perf_counter(graph_repos_stars, 'stars', ['OWNER'])
-    repo_data, repo_time = perf_counter(graph_repos_stars, 'repos', ['OWNER'])
-    contrib_data, contrib_time = perf_counter(graph_repos_stars, 'repos', ['OWNER', 'COLLABORATOR', 'ORGANIZATION_MEMBER'])
-    follower_data, follower_time = perf_counter(follower_getter, USER_NAME)
+def generate(metrics: dict) -> None:
+    outputs = {ROOT / "dark_mode.svg": template_with_metrics(metrics, "dark"),
+               LIGHT: template_with_metrics(metrics, "light")}
+    # Validate both complete files before touching either last-known-good SVG.
+    for content in outputs.values():
+        ET.fromstring(content)
+    temporaries = {}
+    originals = {path: path.read_bytes() if path.exists() else None for path in outputs}
+    replaced = []
+    try:
+        for path, content in outputs.items():
+            fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(content)
+            temporaries[path] = name
+        for path, name in temporaries.items():
+            os.replace(name, path)
+            replaced.append(path)
+    except OSError:
+        for path in replaced:
+            original = originals[path]
+            if original is None:
+                path.unlink(missing_ok=True)
+            else:
+                atomic_write(path, original.decode("utf-8"))
+        raise
+    finally:
+        for name in temporaries.values():
+            if os.path.exists(name):
+                os.unlink(name)
 
-    # several repositories that I've contributed to have since been deleted.
-    if OWNER_ID == {'id': 'MDQ6VXNlcjU3MzMxMTM0'}: # only calculate for user Andrew6rant
-        archived_data = add_archive()
-        for index in range(len(total_loc)-1):
-            total_loc[index] += archived_data[index]
-        contrib_data += archived_data[-1]
-        commit_data += int(archived_data[-2])
 
-    for index in range(len(total_loc)-1): total_loc[index] = '{:,}'.format(total_loc[index]) # format added, deleted, and total LOC
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--preview", action="store_true",
+                        help="render current checked-in stats without GitHub credentials")
+    parser.add_argument("--diagnose", action="store_true",
+                        help="check authentication, repository discovery, and one authored history item")
+    parser.add_argument("--verbose", action="store_true",
+                        help="print each GraphQL request attempt")
+    args = parser.parse_args()
+    started = time.monotonic()
+    try:
+        if args.preview:
+            progress("Preview mode: loading last-known-good statistics; network disabled")
+            metrics = existing_metrics()
+            metrics["age_data"] = age_text()
+        else:
+            token = os.environ.get("ACCESS_TOKEN", "")
+            login = os.environ.get("USER_NAME", "")
+            if not token and os.environ.get("USER_NAME"):
+                if os.isatty(0):
+                    import getpass
+                    token = getpass.getpass("GitHub ACCESS_TOKEN (not echoed): ")
+                elif os.environ.get("ACCESS_TOKEN_BASE64"):
+                    token = base64.b64decode(os.environ["ACCESS_TOKEN_BASE64"]).decode("utf-8")
+            if not token:
+                progress("Authentication: FAILED; ACCESS_TOKEN is missing")
+            if not login:
+                progress("Authentication: FAILED; USER_NAME is missing")
+            api = GitHub(token, login, verbose=args.verbose)
+            if args.diagnose:
+                diagnose(api)
+                return
+            metrics = metrics_from_github(api)
+        progress("SVG generation: validating dark and light themes")
+        generate(metrics)
+        progress(f"SVG generation: complete; elapsed {time.monotonic() - started:.1f}s")
+    except (GitHubRequestError, RuntimeError, OSError, ValueError) as exc:
+        progress(f"Run failed: {exc}; last-known-good SVGs remain when generation did not complete")
+        raise SystemExit(1) from exc
 
-    svg_overwrite('dark_mode.svg', age_data, commit_data, star_data, repo_data, contrib_data, follower_data, total_loc[:-1])
-    svg_overwrite('light_mode.svg', age_data, commit_data, star_data, repo_data, contrib_data, follower_data, total_loc[:-1])
 
-    # move cursor to override 'Calculation times:' with 'Total function time:' and the total function time, then move cursor back
-    print('\033[F\033[F\033[F\033[F\033[F\033[F\033[F\033[F',
-        '{:<21}'.format('Total function time:'), '{:>11}'.format('%.4f' % (user_time + age_time + loc_time + commit_time + star_time + repo_time + contrib_time)),
-        ' s \033[E\033[E\033[E\033[E\033[E\033[E\033[E\033[E', sep='')
-
-    print('Total GitHub GraphQL API calls:', '{:>3}'.format(sum(QUERY_COUNT.values())))
-    for funct_name, count in QUERY_COUNT.items(): print('{:<28}'.format('   ' + funct_name + ':'), '{:>6}'.format(count))
+if __name__ == "__main__":
+    main()
