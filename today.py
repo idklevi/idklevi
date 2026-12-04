@@ -117,6 +117,8 @@ class GitHub:
                 self.rate_remaining = response.headers.get("X-RateLimit-Remaining", "unknown")
                 progress(f"API response {self.request_count}: {elapsed:.2f}s; rate remaining "
                          f"{self.rate_remaining}; elapsed {time.monotonic() - self.started:.1f}s")
+                if response.status_code == 401:
+                    raise GitHubPermissionError("GitHub rejected request with HTTP 401")
                 if response.status_code in (403, 429):
                     try:
                         detail = str(response.json()).lower()

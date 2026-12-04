@@ -13,18 +13,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  generate:
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
 
@@ -41,23 +41,48 @@ jobs:
       - name: Validate generated SVGs
         run: python -c 'import xml.etree.ElementTree as ET; ET.parse("dark_mode.svg"); ET.parse("light_mode.svg")'
 
-      - name: Publish generated SVGs
-        if: (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && !cancelled()
+      - name: Upload validated SVGs
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: profile-svgs
+          path: |
+            dark_mode.svg
+            light_mode.svg
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: generate
+    if: needs.generate.result == 'success' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+
+      - name: Download validated SVGs
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: profile-svgs
+          path: generated
+
+      - name: Publish both SVGs in one commit
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          export GH_TOKEN="$GITHUB_TOKEN"
-          if gh api "repos/${GITHUB_REPOSITORY}/contents/dark_mode.svg?ref=${GITHUB_REF_NAME}" --jq .content | base64 -d | cmp -s dark_mode.svg -; then
-            if gh api "repos/${GITHUB_REPOSITORY}/contents/light_mode.svg?ref=${GITHUB_REF_NAME}" --jq .content | base64 -d | cmp -s light_mode.svg -; then
-              echo "Generated files are unchanged."
-              exit 0
-            fi
+          gh auth setup-git
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp generated/dark_mode.svg dark_mode.svg
+          cp generated/light_mode.svg light_mode.svg
+          if git diff --quiet -- dark_mode.svg light_mode.svg; then
+            echo "Generated files are unchanged."
+            exit 0
           fi
-          gh api --method PUT "repos/${GITHUB_REPOSITORY}/contents/dark_mode.svg" \
-            -f message="Update profile statistics [skip actions]" \
-            -f content="$(base64 < dark_mode.svg | tr -d '\n')" \
-            -f sha="$(gh api "repos/${GITHUB_REPOSITORY}/contents/dark_mode.svg?ref=${GITHUB_REF_NAME}" --jq .sha)" \
-            -f branch="$GITHUB_REF_NAME"
-          gh api --method PUT "repos/${GITHUB_REPOSITORY}/contents/light_mode.svg" \
-            -f message="Update profile statistics [skip actions]" \
-            -f content="$(base64 < light_mode.svg | tr -d '\n')" \
-            -f sha="$(gh api "repos/${GITHUB_REPOSITORY}/contents/light_mode.svg?ref=${GITHUB_REF_NAME}" --jq .sha)" \
-            -f branch="$GITHUB_REF_NAME"
+          git add dark_mode.svg light_mode.svg
+          git commit -m "Update profile statistics [skip actions]"
+          git push origin "HEAD:${GITHUB_REF_NAME}"

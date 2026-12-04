@@ -209,6 +209,14 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual(api.query("query", {}), {"ok": 1})
         self.assertEqual(slept, [4])
 
+    def test_http_401_authentication_failure_is_not_retried(self):
+        denied = FakeResponse({"message": "Bad credentials"}, 401)
+        session = QueueSession([denied, FakeResponse({"data": {"ok": True}})])
+        api = today.GitHub("token", "idklevi", session, sleep=lambda _: None)
+        with self.assertRaisesRegex(today.GitHubPermissionError, "HTTP 401"):
+            api.query("query", {})
+        self.assertEqual(len(session.calls), 1)
+
     def test_permission_denial_is_permanent(self):
         denied = FakeResponse({"message": "Resource not accessible by integration"}, 403)
         session = QueueSession([denied, denied, denied])
@@ -541,6 +549,39 @@ class SvgTests(unittest.TestCase):
                     today.generate(self.metrics)
             self.assertEqual(dark.read_text(encoding="utf-8"), "old dark")
             self.assertEqual(light.read_text(encoding="utf-8"), "old light")
+
+
+class WorkflowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = (today.ROOT / ".github/workflows/build.yaml").read_text(encoding="utf-8")
+
+    def test_generation_is_read_only_and_publication_waits_for_success(self):
+        generate = self.workflow.split("  publish:\n", 1)[0]
+        publish = "  publish:\n" + self.workflow.split("  publish:\n", 1)[1]
+        self.assertIn("  generate:\n", generate)
+        self.assertIn("permissions:\n      contents: read", generate)
+        self.assertLess(generate.index("- name: Generate profile SVGs"),
+                        generate.index("- name: Validate generated SVGs"))
+        self.assertLess(generate.index("- name: Validate generated SVGs"),
+                        generate.index("- name: Upload validated SVGs"))
+        self.assertIn("needs: generate", publish)
+        self.assertIn("if: needs.generate.result == 'success' &&", publish)
+        self.assertIn("contents: write", publish)
+
+    def test_publish_injects_token_and_commits_both_svgs_once(self):
+        publish_step = self.workflow.split("- name: Publish both SVGs in one commit", 1)[1]
+        self.assertIn("GH_TOKEN: ${{ github.token }}", publish_step)
+        self.assertIn("git add dark_mode.svg light_mode.svg", publish_step)
+        self.assertEqual(publish_step.count("git commit -m"), 1)
+        self.assertEqual(publish_step.count("git push origin"), 1)
+        self.assertNotIn("gh api --method PUT", publish_step)
+
+    def test_deprecated_node20_action_major_versions_replaced(self):
+        self.assertIn("actions/checkout@v7.0.1", self.workflow)
+        self.assertIn("actions/setup-python@v7.1.0", self.workflow)
+        self.assertNotIn("actions/checkout@v4", self.workflow)
+        self.assertNotIn("actions/setup-python@v5", self.workflow)
 
 
 if __name__ == "__main__":
