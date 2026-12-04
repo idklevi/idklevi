@@ -1,4 +1,5 @@
 import datetime as dt
+import gzip
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 import requests
+from graphql import build_schema, parse, validate
 
 import today
 
@@ -100,7 +102,8 @@ class GitHubTests(unittest.TestCase):
             api.repositories()
         query_text = query.call_args.args[0]
         self.assertIn("OWNER,COLLABORATOR,ORGANIZATION_MEMBER", query_text)
-        self.assertIn("isOwnedByViewer", query_text)
+        self.assertIn("owner{login}", query_text)
+        self.assertNotIn("isOwnedByViewer", query_text)
 
     def test_graphql_errors_on_http_200_fail_without_using_partial_data(self):
         error = FakeResponse({"errors": [{"message": "bad query"}]})
@@ -157,9 +160,10 @@ class GitHubTests(unittest.TestCase):
 
             def repositories(self):
                 return [
-                    {"id": "empty", "nameWithOwner": "idklevi/empty", "stargazerCount": 0, "isOwnedByViewer": True,
-                     "defaultBranchRef": None},
-                    {"id": "repo", "nameWithOwner": "idklevi/repo", "stargazerCount": 2, "isOwnedByViewer": True,
+                    {"id": "empty", "nameWithOwner": "idklevi/empty", "owner": {"login": "IdKlEvI"},
+                     "stargazerCount": 0, "defaultBranchRef": None},
+                    {"id": "repo", "nameWithOwner": "idklevi/repo", "owner": {"login": "IDKLEVI"},
+                     "stargazerCount": 2,
                      "defaultBranchRef": {"name": "main", "target": {"oid": self.head}}},
                 ]
 
@@ -192,6 +196,7 @@ class GitHubTests(unittest.TestCase):
             self.assertEqual(second.scans, 0)
             self.assertLess(warm_seconds, cold_seconds)
             self.assertEqual(changed.scans, 1)
+            self.assertEqual((m1["repo_data"], m1["star_data"]), (2, 2))
             self.assertEqual((m1["commit_data"], m1["loc_add"], m1["loc_del"]), (1, 10, 3))
             self.assertEqual(m2, m1)
             self.assertEqual(m3["repo_data"], 2)
@@ -314,10 +319,15 @@ class GitHubTests(unittest.TestCase):
                 return {"id": "user", "login": "idklevi", "followers": {"totalCount": 1}}
 
             def repositories(self):
-                return [{"id": "r1", "nameWithOwner": "idklevi/one", "stargazerCount": 1,"isOwnedByViewer": True,
+                return [{"id": "r1", "nameWithOwner": "idklevi/one", "owner": {"login": "IDKLEVI"},
+                         "stargazerCount": 1,
                          "defaultBranchRef": {"name":"main", "target": {"oid": "h1"}}},
-                        {"id": "r2", "nameWithOwner": "idklevi/fork", "stargazerCount": 2,"isOwnedByViewer": True,
-                         "defaultBranchRef": {"name":"main", "target": {"oid": "h2"}}}]
+                        {"id": "r2", "nameWithOwner": "idklevi/fork", "owner": {"login": "idklevi"},
+                         "stargazerCount": 2,
+                         "defaultBranchRef": {"name":"main", "target": {"oid": "h2"}}},
+                        {"id": "collab", "nameWithOwner": "other/collab", "owner": {"login": "other"},
+                         "stargazerCount": 50,
+                         "defaultBranchRef": {"name":"main", "target": {"oid": "h3"}}}]
 
             def repo_history(self, repo, user_id, entry, persist):
                 stats = {self.shared: [8, 3]}
@@ -329,9 +339,10 @@ class GitHubTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.object(
                 today, "cache_path", return_value=Path(temp) / "cache.json"):
             metrics = today.metrics_from_github(API(), dt.date(2025, 1, 1))
+        self.assertEqual((metrics["repo_data"], metrics["star_data"]), (2, 3))
         self.assertEqual(metrics["commit_data"], 1)
         self.assertEqual((metrics["loc_add"], metrics["loc_del"]), (8, 3))
-        self.assertEqual(metrics["contrib_data"], 2)
+        self.assertEqual(metrics["contrib_data"], 3)
 
     def test_repeated_history_cursor_fails(self):
         page = {"repository": {"object": {"history": {
@@ -409,6 +420,21 @@ class GitHubTests(unittest.TestCase):
                               "defaultBranchRef": {"target": {"oid": "head"}}},
                              "user-id", entry, lambda: None)
         self.assertEqual([call.args[1]["pageSize"] for call in query.call_args_list], [100, 50])
+
+
+class GraphQLSchemaTests(unittest.TestCase):
+    def test_all_operations_validate_against_current_github_public_schema(self):
+        schema_path = today.ROOT / "tests/fixtures/github-schema.graphql.gz"
+        schema_sdl = gzip.decompress(schema_path.read_bytes()).decode("utf-8")
+        # GitHub's public SDL has unrelated interface deprecation inconsistencies.
+        schema = build_schema(schema_sdl, assume_valid=True)
+        for name, operation in today.GRAPHQL_QUERIES.items():
+            with self.subTest(operation=name):
+                self.assertEqual(validate(schema, parse(operation)), [])
+        self.assertNotIn("isOwnedByViewer", "\n".join(today.GRAPHQL_QUERIES.values()))
+        invalid = parse("query { viewer { repositories(first: 1) { nodes { isOwnedByViewer } } } }")
+        errors = validate(schema, invalid)
+        self.assertTrue(any("isOwnedByViewer" in error.message for error in errors))
 
 
 class SvgTests(unittest.TestCase):
@@ -561,6 +587,9 @@ class WorkflowTests(unittest.TestCase):
         publish = "  publish:\n" + self.workflow.split("  publish:\n", 1)[1]
         self.assertIn("  generate:\n", generate)
         self.assertIn("permissions:\n      contents: read", generate)
+        self.assertIn("cache/requirements-test.txt", generate)
+        self.assertLess(generate.index("- name: Run regression tests"),
+                        generate.index("- name: Generate profile SVGs"))
         self.assertLess(generate.index("- name: Generate profile SVGs"),
                         generate.index("- name: Validate generated SVGs"))
         self.assertLess(generate.index("- name: Validate generated SVGs"),

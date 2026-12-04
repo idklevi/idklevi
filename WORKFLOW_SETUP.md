@@ -7,6 +7,8 @@ cd profile-readme
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r cache/requirements.txt
+python -m pip install -r cache/requirements-test.txt
+python -m unittest -v
 ```
 
 Store `ACCESS_TOKEN` in your shell keychain or enter it silently for this shell. Never paste it in chat or save it in the repository:
@@ -23,6 +25,8 @@ Store token once in macOS Keychain with `security add-generic-password -a "$USER
 The script requires Python 3.10+ and `requests`. Classic and fine-grained PATs work if they can read all queried resources. Public repository history needs no extra repository grant. Private history needs repository metadata and contents read access. `viewer`, public profile, followers and repository listing need authenticated account access; classic PATs generally need `read:user` and `repo` for private repositories. GitHub may change fine-grained permission mapping. Test with `--diagnose`.
 
 ## Commands
+
+Regression suite validates every GraphQL operation against the checked-in GitHub public schema snapshot before workflow generation. Refresh `tests/fixtures/github-schema.graphql.gz` from the [official public schema](https://docs.github.com/public/fpt/schema.docs.graphql) when GitHub changes its schema.
 
 - `python today.py --diagnose`: verify token identity via GraphQL `viewer`, list repositories, query one authored commit. Does not write SVGs.
 - `python today.py --verbose`: generate with request attempts and flushed progress.

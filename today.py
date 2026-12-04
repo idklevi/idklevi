@@ -32,6 +32,30 @@ CACHE_SCHEMA_VERSION = 2
 INDIA = ZoneInfo("Asia/Kolkata")
 SVG = "{http://www.w3.org/2000/svg}"
 
+GRAPHQL_QUERIES = {
+    "viewer": "query{viewer{login id createdAt followers{totalCount}}}",
+    "repositories": (
+        "query($login:String!,$cursor:String){user(login:$login){repositories("
+        "first:100,after:$cursor,ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){"
+        "nodes{id nameWithOwner owner{login} isArchived stargazerCount "
+        "defaultBranchRef{name target{... on Commit{oid}}}} "
+        "pageInfo{hasNextPage endCursor}}}}"
+    ),
+    "diagnostic_history": (
+        "query($owner:String!,$name:String!,$head:GitObjectID!,$author:CommitAuthor!) "
+        "{ repository(owner:$owner,name:$name) { object(oid:$head) { ... on Commit { "
+        "history(first:1,author:$author) { edges { node { oid } } "
+        "pageInfo { hasNextPage } } } } } }"
+    ),
+    "repository_history": (
+        "query($owner:String!,$name:String!,$head:GitObjectID!,$author:CommitAuthor!,"
+        "$cursor:String,$pageSize:Int!) { repository(owner:$owner,name:$name) { "
+        "object(oid:$head) { ... on Commit { history(first:$pageSize,after:$cursor,"
+        "author:$author) { edges { node { oid additions deletions } } "
+        "pageInfo { hasNextPage endCursor } } } } } }"
+    ),
+}
+
 
 class GitHubRequestError(RuntimeError):
     pass
@@ -200,7 +224,7 @@ class GitHub:
 
     def profile(self) -> dict:
         try:
-            data = self.query("query{viewer{login id createdAt followers{totalCount}}}", {})
+            data = self.query(GRAPHQL_QUERIES["viewer"], {})
         except GitHubRequestError as exc:
             progress(f"Authentication: FAILED ({type(exc).__name__})")
             raise
@@ -216,10 +240,9 @@ class GitHub:
         return user
 
     def repositories(self) -> list[dict]:
-        query = """query($login:String!,$cursor:String){user(login:$login){repositories(first:100,after:$cursor,ownerAffiliations:[OWNER,COLLABORATOR,ORGANIZATION_MEMBER]){nodes{id nameWithOwner isOwnedByViewer isArchived stargazerCount defaultBranchRef{name target{... on Commit{oid}}}} pageInfo{hasNextPage endCursor}}}}"""
         repos, cursor, seen = [], None, set()
         while True:
-            data = self.query(query, {"login": self.login, "cursor": cursor})
+            data = self.query(GRAPHQL_QUERIES["repositories"], {"login": self.login, "cursor": cursor})
             connection = (data.get("user") or {}).get("repositories")
             if connection is None:
                 raise GitHubRequestError("GitHub returned no repository data")
@@ -236,9 +259,8 @@ class GitHub:
 
     def diagnostic_history(self, repo: dict, user_id: str) -> None:
         owner, name = repo["nameWithOwner"].split("/", 1)
-        query = """query($owner:String!,$name:String!,$head:GitObjectID!,$author:CommitAuthor!){repository(owner:$owner,name:$name){object(oid:$head){... on Commit{history(first:1,author:$author){edges{node{oid}} pageInfo{hasNextPage}}}}}}"""
         head = repo["defaultBranchRef"]["target"]["oid"]
-        data = self.query(query, {"owner": owner, "name": name, "head": head,
+        data = self.query(GRAPHQL_QUERIES["diagnostic_history"], {"owner": owner, "name": name, "head": head,
                                   "author": {"id": user_id}})
         repository = data.get("repository")
         if not repository:
@@ -254,7 +276,6 @@ class GitHub:
             persist()
             return {}
         owner, name = repo["nameWithOwner"].split("/", 1)
-        query = """query($owner:String!,$name:String!,$head:GitObjectID!,$author:CommitAuthor!,$cursor:String,$pageSize:Int!){repository(owner:$owner,name:$name){object(oid:$head){... on Commit{history(first:$pageSize,after:$cursor,author:$author){edges{node{oid additions deletions}} pageInfo{hasNextPage endCursor}}}}}}"""
         pending = entry.get("pending")
         candidate = (pending or {}).get("head") or branch["target"]["oid"]
         if not pending or pending.get("head") != candidate:
@@ -278,7 +299,7 @@ class GitHub:
                 persist()
                 return pending["commits"]
             try:
-                data = self.query(query, variables)
+                data = self.query(GRAPHQL_QUERIES["repository_history"], variables)
             except GitHubTimeout:
                 if pending["page_size"] <= 10:
                     raise
@@ -457,7 +478,10 @@ def metrics_from_github(api: GitHub, today: dt.date | None = None) -> dict:
             if branch_ref is not None:
                 entry["branch"] = branch_ref.get("name")
         updated[repo_id] = entry
-        if repo.get("isOwnedByViewer"):
+        owner_login = (repo.get("owner") or {}).get("login")
+        if not isinstance(owner_login, str):
+            raise GitHubRequestError(f"GitHub returned no owner login for {repo['nameWithOwner']}")
+        if owner_login.casefold() == user["login"].casefold():
             owned_count += 1
             if repo.get("stargazerCount") is None:
                 raise GitHubRequestError("GitHub returned no repository star count")
